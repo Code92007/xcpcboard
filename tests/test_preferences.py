@@ -1,3 +1,4 @@
+import copy
 from pathlib import Path
 import tempfile
 import unittest
@@ -12,6 +13,114 @@ URL = 'https://board.xcpcio.com/' + PATH
 
 
 class PreferenceTests(unittest.TestCase):
+    def test_xiamen_upgrade_links_warmup_and_preserves_verified_preferences(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = server.Store(directory)
+            warmup = server.board_source(server.XIAMEN_STATION['warmup_board_url'])[0]
+            path = server.board_source(server.XIAMEN_STATION['board_url'])[0]
+            old_key, key = server.source_key(warmup), server.source_key(path)
+            title = '第十二届中国大学生程序设计竞赛（厦门）'
+            old = dict(provider='iccpc', path=warmup, fetched_at=1,
+                       config=dict(title=title+'-热身赛', start_time='2026-11-21 15:00:00'),
+                       teams=[dict(team_id='A01', name='一队', school='甲校', tmember='甲、乙、丙')])
+            new = dict(provider='iccpc', path=path, fetched_at=2,
+                       config=dict(title=title, start_time='2026-11-22 09:00:00'),
+                       teams=[dict(team_id='#cpc1002_B02', name='一队', school='甲校', tmember='甲、乙、丁')])
+            profile = dict(notes={'A01':'群友备注'}, public_groups=[
+                dict(id='friends', name='群友', teams=['A01'])], default_group='friends',
+                cf_bindings={'A01':[dict(member='甲', handle='first'), dict(member='丙', handle='changed_roster')]})
+            station = next(s for s in store.config['contests'] if s['id']=='xiamen')
+            station.pop('warmup_board_url')
+            station.update(title='自定义厦门', board_url=server.XIAMEN_STATION['warmup_board_url'],
+                           reveal=True, profiles={old_key:copy.deepcopy(profile)})
+            others = copy.deepcopy(store.config['contests'][:-1])
+            server.atomic_json(store.config_path, store.config)
+            for raw in [old, new]:
+                server.atomic_json(Path(directory)/(server.source_key(raw['path'])+'.json.gz'), raw, True)
+            upgraded = server.Store(directory)
+            self.assertEqual(upgraded.station('xiamen')['title'], '自定义厦门')
+            self.assertEqual(upgraded.station('xiamen')['board_url'], server.XIAMEN_STATION['warmup_board_url'])
+            upgraded.update('xiamen', dict(board_url=server.XIAMEN_STATION['board_url'], title='CCPC 厦门'))
+            public = upgraded.public_station(upgraded.station('xiamen'))
+            self.assertFalse(public['reveal'])
+            self.assertEqual(public['notes'], {'B02':'群友备注'})
+            self.assertEqual(public['public_groups'][0]['teams'], ['B02'])
+            self.assertEqual(public['default_group'], 'friends')
+            self.assertEqual(public['cf_bindings'], {'B02':[dict(member='甲', handle='first')]})
+            self.assertEqual(public['preference_sources'][0]['team_map'], {'A01':'B02'})
+            self.assertEqual(upgraded.station('xiamen')['profiles'][old_key], profile)
+            self.assertEqual(upgraded.config['contests'][:-1], others)
+            self.assertEqual(server.Store(directory).station('xiamen'), upgraded.station('xiamen'))
+
+    def test_leshan_pending_then_formal_preserves_profiles_bindings_and_browser_mapping(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = server.Store(directory)
+            warmup = server.board_source(server.LESHAN_STATION['warmup_board_url'])[0]
+            path = server.board_source(server.LESHAN_STATION['board_url'])[0]
+            old_key, key = server.source_key(warmup), server.source_key(path)
+            title = '第十二届中国大学生程序设计竞赛（乐山）'
+            old = dict(provider='iccpc', path=warmup, fetched_at=1,
+                       config=dict(title=title+'-热身赛', start_time='2026-11-07 15:00:00',
+                                   end_time='2026-11-07 17:00:00'),
+                       teams=[dict(team_id='K12', name='一队', school='甲校', tmember='甲、乙、丙')],
+                       runs=[], problems=[], ccpc_meta=dict(n_problems=0))
+            profile = dict(notes={'K12':'尺子（rui_er）'}, public_groups=[
+                dict(id='friends', name='群友', teams=['K12']),
+                dict(id='cyber', name='赛博大战', teams=['K12'])], default_group='friends',
+                cf_bindings={'K12':[dict(member='甲', handle='rui_er')]})
+            station = next(s for s in store.config['contests'] if s['id'] == 'leshan')
+            station.update(board_url=server.LESHAN_STATION['warmup_board_url'], reveal=True,
+                           archive_mode='current', profiles={old_key:copy.deepcopy(profile)})
+            server.atomic_json(store.config_path, store.config)
+            server.atomic_json(Path(directory)/(old_key+'.json.gz'), old, True)
+            store = server.Store(directory)
+            store.update('leshan', dict(board_url=server.LESHAN_STATION['board_url'],
+                                         title='CCPC 乐山', archive_mode='auto'))
+            pending = store.public_station(store.station('leshan'))
+            self.assertFalse(pending['reveal'])
+            self.assertEqual(pending['preference_preview']['source'], old_key)
+            for field in ['notes', 'public_groups', 'default_group', 'cf_bindings']:
+                self.assertEqual(pending[field], profile[field])
+            self.assertNotIn(key, store.station('leshan')['profiles'])
+            profile['public_groups'].append(dict(id='new-group', name='新分组', teams=['K12']))
+            profile['notes']['K12'] += '，新增备注'
+            profile['cf_bindings']['K12'].append(dict(member='乙', handle='another_account'))
+            store.update('leshan', dict(source=old_key, **profile))
+            store.update('leshan', dict(source=old_key,
+                team_groups=dict(team='K12', remove=['cyber'], add=['friends','new-group'])))
+            profile['public_groups'][1]['teams'] = []
+            store = server.Store(directory)
+            for field in ['notes', 'public_groups', 'default_group', 'cf_bindings']:
+                self.assertEqual(store.public_station(store.station('leshan'))[field], profile[field])
+            self.assertNotIn(key, store.station('leshan')['profiles'])
+            before = store.config_path.read_bytes()
+            with self.assertRaisesRegex(ValueError, '榜单已切换'):
+                store.update('leshan', dict(source=key, public_groups=[]))
+            with self.assertRaisesRegex(ValueError, '参赛名单'):
+                store.update('leshan', dict(source=old_key, cf_binding=dict(team='K12',
+                    members=[dict(member='其他人', handle='invalid_member')])))
+            self.assertEqual(store.config_path.read_bytes(), before)
+            new = dict(provider='iccpc', path=path, fetched_at=2,
+                       config=dict(title=title, start_time='2026-11-08 09:00:00',
+                                   end_time='2026-11-08 14:00:00'),
+                       teams=[dict(team_id='#cpc1002_C04', name='一队', school='甲校', tmember='甲、乙、丙')])
+            server.atomic_json(Path(directory)/(key+'.json.gz'), new, True)
+            restored = server.Store(directory)
+            public = restored.public_station(restored.station('leshan'))
+            self.assertIsNone(public['preference_preview'])
+            self.assertEqual(public['notes'], {'C04':profile['notes']['K12']})
+            self.assertEqual(public['cf_bindings'], {'C04':profile['cf_bindings']['K12']})
+            self.assertEqual([g['teams'] for g in public['public_groups']], [['C04'], [], ['C04']])
+            self.assertEqual(public['default_group'], 'friends')
+            self.assertEqual(public['preference_sources'][0]['team_map'], {'K12':'C04'})
+            self.assertEqual(restored.station('leshan')['profiles'][old_key], profile)
+            self.assertEqual(restored.raw[old_key], old)
+            self.assertEqual(server.Store(directory).station('leshan'), restored.station('leshan'))
+            before = restored.config_path.read_bytes()
+            with self.assertRaisesRegex(ValueError, '榜单已切换'):
+                restored.update('leshan', dict(source=old_key, public_groups=[]))
+            self.assertEqual(restored.config_path.read_bytes(), before)
+
     def test_girls_uuid_switch_verifies_title_year_school_and_survives_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             store = server.Store(directory)
@@ -34,7 +143,8 @@ class PreferenceTests(unittest.TestCase):
                                       public_groups=[dict(id='friends', name='群友', teams=['A01','B02'])], default_group='friends'))
             store.update('girls', dict(board_url='https://rank.iccpc.cn/r/'+path.split(':')[1]))
             before = store.station('girls')['profiles'][old_key]
-            with patch.object(store.fetcher, 'get', side_effect=HTTPError('https://rank.iccpc.cn', 404, 'Not Found', {}, None)):
+            with patch.object(store.fetcher, 'get', side_effect=HTTPError('https://rank.iccpc.cn', 404, 'Not Found', {}, None)), \
+                 patch.object(store.fetcher, 'iccpc_listing', side_effect=ValueError('页面数据尚未提供')):
                 store.refresh(store.station('girls'))
             self.assertEqual(store.station('girls')['profiles'][old_key], before)
             self.assertEqual(store.board('girls')['station']['preference_sources'], [])
@@ -45,7 +155,7 @@ class PreferenceTests(unittest.TestCase):
             self.assertEqual(pending['default_group'], 'friends')
             self.assertEqual(pending['preference_preview']['source'], old_key)
             self.assertEqual(pending['preference_preview']['teams'][0],
-                             dict(id='A01', name='一队', organization='甲校', location='A01'))
+                             dict(id='A01', name='一队', organization='甲校', members=[], location='A01'))
             self.assertNotIn(key, store.station('girls')['profiles'])
             server.atomic_json(Path(directory)/(key+'.json.gz'), new, True)
             restored = server.Store(directory)

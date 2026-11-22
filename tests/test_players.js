@@ -1,0 +1,18 @@
+'use strict';
+const assert=require('node:assert/strict');
+const P=require('../static/players.js');
+const player=(id,official,star,rating,max_rating)=>({id,name:id,school:'大学',handles:['handle'+id],summary:{official,star},rating,max_rating});
+const a=player('a',[1,0,0],[0,0,0],1500,2200),b=player('b',[0,20,50],[2,0,0],2000,2100),c=player('c',[null,null,null],[null,null,null],null,null),d=player('d',[0,1,0],[0,0,0],0,0);
+assert.deepEqual(P.filter([b,a,c,d]).map(p=>p.id),['a','b','d','c']);
+assert.deepEqual(P.filter([a,b,c,d],{merge:true}).map(p=>p.id),['b','a','d','c']);
+assert.deepEqual(P.filter([a,b,c,d],{sort:'rating'}).map(p=>p.id),['b','a','d','c']);
+assert.deepEqual(P.filter([a,b,c,d],{sort:'max_rating'}).map(p=>p.id),['a','b','d','c']);
+assert.deepEqual(P.filter([a,b,c,d],{sort:'rating',direction:1}).map(p=>p.id),['d','a','b','c']);
+assert.equal(P.filter([a,b,c],{q:'大学 HANDLEb'}).length,1);
+assert.equal(P.filter([a,b,c],{school:'另一所大学'}).length,0);
+assert.deepEqual(P.medals(c,true),[null,null,null]);
+assert.deepEqual(P.medals(player('x',[null,1,0],[2,null,0]),true),[2,1,0]);
+const champion={...a,regional_best:{rank:1}},fourth={...b,regional_best:{rank:4}};
+assert.deepEqual(P.filter([c,fourth,champion],{sort:'regional_best'}).map(p=>p.id),['a','b','c']);
+assert.deepEqual(P.filter([c,fourth,champion],{sort:'regional_best',direction:1}).map(p=>p.id),['b','a','c']);
+console.log('Player sorting, merged medals, unknown statistics and filters passed.');

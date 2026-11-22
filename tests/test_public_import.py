@@ -12,6 +12,33 @@ def team(tid, name='队伍', org='甲校', members=None):
 
 
 class PublicImportTests(unittest.TestCase):
+    def test_pending_rosters_support_public_import_without_creating_formal_profiles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = server.Store(directory)
+            for sid in ['girls', 'leshan']:
+                path = server.board_source(store.station(sid)['warmup_board_url'])[0]
+                key = server.source_key(path)
+                raw = dict(provider='iccpc', path=path, fetched_at=1,
+                    config=dict(start_time='2026-11-07 15:00:00', end_time='2026-11-07 17:00:00'),
+                    teams=[dict(team_id=sid, name='同队', school='甲校', tmember='甲、乙')],
+                    runs=[], problems=[], ccpc_meta=dict(n_problems=0))
+                server.atomic_json(Path(directory)/(key+'.json.gz'), raw, True)
+                store.load(path)
+            source = store.preference_key(store.station('girls'))
+            target = store.preference_key(store.station('leshan'))
+            store.update('girls', dict(source=source, notes={'girls':'群友备注'},
+                public_groups=[dict(id='friends', name='群友', teams=['girls'])],
+                cf_bindings={'girls':[dict(member='甲', handle='first')]}))
+            request = dict(source=target, sources=[dict(id='girls', source=source)], groups=['群友'])
+            before = store.config_path.read_bytes()
+            self.assertEqual(store.import_public('leshan', request)['plan']['notes'], {'leshan':'群友备注'})
+            self.assertEqual(store.config_path.read_bytes(), before)
+            public = store.import_public('leshan', {**request, 'apply':True})['station']
+            self.assertEqual(public['public_groups'][0]['teams'], ['leshan'])
+            self.assertEqual(public['cf_bindings'], {'leshan':[dict(member='甲', handle='first')]})
+            self.assertNotIn(public['source'], store.station('leshan')['profiles'])
+            self.assertIsNone(store.board('leshan')['board'])
+
     def test_changed_roster_same_name_and_ambiguous_teams_do_not_match(self):
         before = [team('old', members=['甲','乙','丙']), team('single', '单人', members=['同名']),
                   team('dup1', '重名'), team('dup2', '重名')]

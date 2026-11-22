@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#27785f"><title>名人堂 · XCPC Board</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/style.css"><link rel="stylesheet" href="/static/players.css">
+<script src="/static/preferences.js" defer></script><script src="/static/players.js" defer></script>
+</head>
+<body class="players-page">
+<header class="topbar"><a class="brand" href="/" aria-label="XCPC Board 首页"><span class="brand-icon">▥</span><strong>XCPC<span>BOARD</span></strong><i>一起看比赛</i></a><nav class="top-actions" aria-label="主导航"><a class="quiet" href="/">观赛榜单</a><a class="quiet active" href="/players" aria-current="page">名人堂</a><button id="managePlayers" class="quiet">补充 CF 账号 ↗</button></nav></header>
+<main class="players-main">
+<div class="page-heading"><div><div class="eyebrow">HALL OF FAME</div><h1>名人堂<span>.</span></h1><p>把赛场上的名字，与熟悉的账号连在一起。</p></div><div class="player-total"><strong id="playerTotal">—</strong><span>位选手</span></div></div>
+<section class="player-tools" aria-label="筛选选手">
+<label class="field">学校 / 机构<select id="playerSchool"><option value="">全部学校 / 机构</option></select></label>
+<label class="field">排序<select id="playerSort"><option value="medals">奖牌 · 金银铜优先</option><option value="regional_best">区域赛最佳名次</option><option value="rating">CF 当前 Rating</option><option value="max_rating">CF 历史最高 Rating</option><option value="name">姓名</option></select></label>
+<label class="field player-query">搜索<input id="playerSearch" type="search" placeholder="姓名、学校 / 机构、Codeforces 账号" autocomplete="off"></label>
+<div class="player-display-options"><label class="check-field player-merge"><input type="checkbox" id="showTeamName" checked>显示代表队名</label><label class="check-field player-merge"><input type="checkbox" id="showStarStats">显示打星战绩</label><label class="check-field player-merge"><input type="checkbox" id="mergeStar">合并打星成绩</label></div>
+</section>
+<div class="player-list-note"><span id="playerViewNote">按金、银、铜数量依次降序；打星战绩默认隐藏，可按需显示。</span><span id="playerCount" role="status"></span></div>
+<div id="playerError" class="player-notice" role="alert" hidden></div>
+<div id="adminTools" class="player-admin-tools" hidden><span id="playerSelectionCount">从赛站选择已绑定账号的选手，或搜索名单补充账号</span><button id="selectBoundPlayers">从赛站账号选择</button><button id="newPlayer">＋ 补充 CF 账号</button><button id="deleteSelectedPlayers" disabled>批量删除</button><button id="removedPlayers">已删除选手</button><button id="logoutPlayers">退出管理</button></div>
+<div class="player-table-wrap"><table class="player-table"><thead><tr><th id="playerSelectHeading" class="player-select-col" scope="col" hidden><input type="checkbox" id="selectAllPlayers" aria-label="选择当前筛选的全部选手"></th><th class="number-col" scope="col">#</th><th scope="col">姓名</th><th scope="col">学校 / 机构</th><th scope="col" id="teamHeading" title="按正式赛累计金、银、铜数量依次比较；完全相同取最近参赛的队名。">代表队名</th><th scope="col" title="正式区域赛的最佳官方名次；相同名次取最近一场。"><button data-sort="regional_best" id="regionalHeading">区域赛最佳</button></th><th scope="col"><button data-sort="medals" id="medalHeading">正式参赛战绩 ↓</button></th><th scope="col" id="starHeading" hidden>打星战绩</th><th scope="col">Codeforces</th><th scope="col"><button data-sort="rating">当前 Rating</button></th><th scope="col"><button data-sort="max_rating">历史最高 Rating</button></th><th scope="col" id="editHeading" hidden>维护</th></tr></thead><tbody id="playerRows"><tr><td colspan="12" class="player-empty">正在读取选手资料…</td></tr></tbody></table></div>
+<p class="player-data-note">仅展示本站榜单中已关联 CF 账号的选手。奖牌汇总来自 CPC Finder 或本站已核对记录；打星按正式金银铜末位的排名边界折算，边界缺失时使用正式队伍的前 10% / 30% / 60%。未核对场次另行标注。代表队名按正式赛累计金银铜最多、同成绩取最近参赛的队名。区域赛最佳使用正式 ICPC / CCPC 区域赛的官方名次。奖牌和 CF 评级每日更新。</p>
+<footer class="site-footer"><span><strong>XCPC BOARD</strong> <span>把关注，留给赛场。</span></span><a href="/">返回观赛榜单 ↗</a></footer>
+</main>
+<dialog id="playerModal"><div class="modal-top"><div><span class="eyebrow">HALL OF FAME</span><h2 id="playerModalTitle"></h2></div><button class="icon-button" id="closePlayerModal" aria-label="关闭">×</button></div><div id="playerModalBody"></div></dialog>
+<div id="toast" role="status" aria-live="polite"></div>
+</body></html>

@@ -25,6 +25,21 @@ def run(rid, tid, pid, second, status):
 
 
 class ScoringTests(unittest.TestCase):
+    def test_legacy_submission_ids_do_not_collapse_each_teams_history(self):
+        raw = fixture()
+        raw['runs'] = [run('1', 't1', '0', 60, 'WA'), run('2', 't1', '0', 120, 'AC'),
+                       run('3', 't1', '1', 180, 'AC')]
+        for submission in raw['runs']:
+            submission['submission_id'] = submission.pop('id')
+        b = server.build_board(raw, dict(board_url=URL), START + 200)
+        team = next(t for t in b['teams'] if t['id'] == 't1')
+        self.assertEqual((team['solved'], team['penalty'], b['total_runs']), (2, 25, 3))
+        for submission in raw['runs']:
+            del submission['submission_id']
+        b = server.build_board(raw, dict(board_url=URL), START + 200)
+        team = next(t for t in b['teams'] if t['id'] == 't1')
+        self.assertEqual((team['solved'], team['penalty'], b['total_runs']), (2, 25, 3))
+
     def test_prestart_teams_are_visible_before_problems_and_transition_to_live_scores(self):
         raw = fixture()
         del raw['config']['problems']
@@ -136,7 +151,7 @@ class PersistenceTests(unittest.TestCase):
         server.atomic_json(self.store.config_path, previous)
         upgraded = server.Store(self.temp.name)
         self.assertEqual([s['id'] for s in upgraded.config['contests']],
-                         ['xian', 'changchun', 'chengdu', 'wuhan', 'girls', 'nanjing', 'leshan'])
+                         ['xian', 'changchun', 'chengdu', 'wuhan', 'girls', 'nanjing', 'leshan', 'shenyang', 'jingzhou', 'xiamen'])
         self.assertEqual(upgraded.config['contests'][:2], previous['contests'])
         self.assertEqual(server.Store(self.temp.name).config, upgraded.config)
 
@@ -191,7 +206,7 @@ class PersistenceTests(unittest.TestCase):
         path = server.board_source(self.store.station('leshan')['board_url'])[0]
         self.store.raw[server.source_key(path)] = dict(provider='iccpc', config=dict(start_time='2026-11-07 15:00:00'),
                                                      time_context=dict(wall_clock_timezone='Asia/Shanghai'))
-        expected = ['nanjing', 'leshan', 'wuhan', 'girls', 'chengdu', 'changchun', 'xian']
+        expected = ['nanjing', 'leshan', 'wuhan', 'girls', 'chengdu', 'changchun', 'xian', 'shenyang', 'jingzhou', 'xiamen']
         self.assertEqual([s['id'] for s in self.store.stations()], expected)
         self.store.update('xian', dict(pinned=True))
         self.assertEqual([s['id'] for s in self.store.stations()], expected)
@@ -203,7 +218,7 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual(self.store.config, before)
 
     def test_unpublished_stations_keep_stable_order_after_restart(self):
-        expected = ['xian', 'changchun', 'chengdu', 'wuhan', 'girls', 'nanjing', 'leshan']
+        expected = ['xian', 'changchun', 'chengdu', 'wuhan', 'girls', 'nanjing', 'leshan', 'shenyang', 'jingzhou', 'xiamen']
         self.assertEqual([s['id'] for s in self.store.stations()], expected)
         self.assertIsNone(self.store.board('girls')['board'])
         self.assertEqual([s['id'] for s in server.Store(self.temp.name).stations()], expected)
@@ -227,7 +242,50 @@ class PersistenceTests(unittest.TestCase):
             self.store.update('nanjing', dict(archive_mode='invalid'))
         self.assertEqual(self.store.config, before)
 
+    def test_provincial_category_roster_and_preferences_survive_restart(self):
+        existing = copy.deepcopy(self.store.config['contests'])
+        url = 'https://board.xcpcio.com/provincial-contest/2026/liaoning-warmup?group=all'
+        created = self.store.update('liaoning', dict(title='辽宁省赛', board_url=url))
+        self.assertEqual((created['contest_type'], created['upstream_group']), ('provincial', 'all'))
+        path = server.board_source(url)[0]
+        raw = dict(fixture(), path=path, fetched_at=START)
+        raw['teams'][1]['group'] = ['guest']
+        raw['config']['group'] = dict(official='省内队伍', guest='省外队伍', unofficial='打星队伍')
+        del raw['config']['problems']
+        key = server.source_key(path)
+        server.atomic_json(Path(self.temp.name)/(key+'.json.gz'), raw, True)
+        self.store.load(path)
+        self.store.update('liaoning', dict(source=key, notes={'t1':'省赛群友'},
+            public_groups=[dict(id='friends', name='群友', teams=['t1','t2'])],
+            cf_bindings={'t1':[dict(member='甲', handle='tourist')]}))
+        profiles = self.store.station('liaoning')['profiles']
+        self.store.update('liaoning', dict(contest_type='regional'))
+        restored = server.Store(self.temp.name)
+        payload = restored.board('liaoning')
+        self.assertEqual(payload['station']['contest_type'], 'regional')
+        self.assertEqual(len(payload['board']['teams']), 3)
+        self.assertEqual({g for t in payload['board']['teams'] for g in t['groups']}, {'official','guest','unofficial'})
+        self.assertEqual(restored.station('liaoning')['profiles'], profiles)
+        restored.update('liaoning', dict(contest_type='auto'))
+        self.assertEqual(restored.public_station(restored.station('liaoning'))['contest_type'], 'provincial')
+        self.assertEqual(restored.config['contests'][:-1], existing)
+        before = copy.deepcopy(restored.config)
+        with self.assertRaisesRegex(ValueError, '自动分类'):
+            restored.update('liaoning', dict(contest_type='other', title='不得保存'))
+        self.assertEqual(restored.config, before)
+
+    def test_existing_regional_links_classify_without_modifying_saved_config(self):
+        before = copy.deepcopy(self.store.config)
+        self.assertTrue(all(s['contest_type']=='regional' and s['contest_type_mode']=='auto'
+                            for s in self.store.stations()))
+        self.assertEqual(self.store.config, before)
+
     def test_iccpc_archive_uses_shanghai_time_and_retains_pending_leshan(self):
+        self.assertEqual(self.store.station('leshan')['board_url'],
+                         'https://rank.iccpc.cn/r/6503f86d-8281-4d33-9da0-b41e6fff4726')
+        self.assertEqual(self.store.station('leshan')['archive_mode'], 'auto')
+        self.store.update('leshan', dict(board_url=server.LESHAN_STATION['warmup_board_url'],
+                                         archive_mode='current'))
         for sid in ['girls', 'leshan']:
             station = self.store.station(sid)
             path = server.board_source(station['board_url'])[0]
@@ -246,6 +304,41 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual(restored.station('leshan')['archive_mode'], 'current')
         restored.update('leshan', dict(archive_mode='auto'))
         self.assertEqual(server.Store(self.temp.name).station('leshan')['archive_mode'], 'auto')
+
+    def test_team_membership_patch_preserves_other_teams_groups_notes_and_bindings(self):
+        path = server.board_source(self.store.station('xian')['board_url'])[0]
+        key = server.source_key(path)
+        raw = dict(fixture(), path=path, fetched_at=1)
+        server.atomic_json(Path(self.temp.name)/(key+'.json.gz'), raw, True)
+        self.store.load(path)
+        groups = [dict(id='friends', name='群友', teams=['t1','t2']),
+                  dict(id='cyber', name='赛博大战', teams=['t2']),
+                  dict(id='another', name='另一组', teams=['star','t1'])]
+        self.store.update('xian', dict(source=key, notes={'t1':'保留备注'}, public_groups=groups,
+            default_group='friends', cf_bindings={'t1':[dict(member='甲', handle='first')]}))
+        # An unrelated group created after the dialog opened must stay intact.
+        groups.append(dict(id='new', name='新分组', teams=['t1','star']))
+        self.store.update('xian', dict(source=key, public_groups=groups))
+        change = dict(team='t1', add=['cyber','another'], remove=['friends'])
+        self.store.update('xian', dict(source=key, team_groups=change))
+        public = self.store.update('xian', dict(source=key, team_groups=change))
+        expected = copy.deepcopy(groups)
+        expected[0]['teams'] = ['t2']
+        expected[1]['teams'] = ['t2','t1']
+        self.assertEqual(public['public_groups'], expected)
+        self.assertEqual(public['notes'], {'t1':'保留备注'})
+        self.assertEqual(public['cf_bindings'], {'t1':[dict(member='甲', handle='first')]})
+        self.assertEqual(public['default_group'], 'friends')
+        restored = server.Store(self.temp.name)
+        self.assertEqual(restored.public_station(restored.station('xian'))['public_groups'], expected)
+        before = restored.config_path.read_bytes()
+        invalid = [dict(team='missing', add=['cyber']), dict(team='t1', add=['deleted']),
+                   dict(team='t1', add=['cyber'], remove=['cyber']), dict(team='t1', add='cyber'),
+                   dict(team='t1', add=[{}]), [], dict(team=1)]
+        for value in invalid:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                restored.update('xian', dict(source=key, team_groups=value))
+            self.assertEqual(restored.config_path.read_bytes(), before)
 
     def test_public_notes_groups_and_source_isolation_across_restart(self):
         s=self.store.public_station(self.store.station('xian'))
@@ -292,13 +385,36 @@ class PersistenceTests(unittest.TestCase):
 
     def test_url_and_config_validation_does_not_mutate_config(self):
         before=copy.deepcopy(self.store.config)
-        for url in ['http://127.0.0.1/x/y','https://board.xcpcio.com.evil.test/a/b','https://board.xcpcio.com/a/../b','https://board.xcpcio.com/a/%2e%2e/b','https://board.xcpcio.com:443/a/b']:
+        for url in ['http://127.0.0.1/x/y','https://board.xcpcio.com.evil.test/a/b','https://board.xcpcio.com/a/../b','https://board.xcpcio.com/a/%2e%2e/b','https://board.xcpcio.com:443/a/b',
+                    'https://xcpcio.com.evil.test/board/a/b','https://xcpcio.com/a/b',
+                    'https://xcpcio.com/board/a/%2e%2e/b','https://xcpcio.com:443/board/a/b']:
             with self.assertRaises(ValueError):
                 self.store.update('xian',dict(board_url=url))
         with self.assertRaises(ValueError):
             self.store.update('xian',dict(freeze_after=float('nan')))
         self.assertEqual(self.store.config,before)
         self.assertEqual(server.board_source(URL)[0],'icpc/51st/xian')
+
+    def test_international_liaoning_formal_link_preserves_station_media(self):
+        warmup = 'https://board.xcpcio.com/provincial-contest/2026/liaoning-warmup?group=all'
+        formal = 'https://xcpcio.com/board/provincial-contest/2026/liaoning'
+        self.store.update('liaoning', dict(title='辽宁省赛 · 热身赛', board_url=warmup,
+            media=[dict(url='https://live.bilibili.com/1987273184', title='东北大学 ACM 直播')],
+            reveal=True, contest_type='provincial'))
+        before = self.store.station('liaoning')
+        updated = self.store.update('liaoning', dict(title='辽宁省赛', board_url=formal+'?group=all'))
+        self.assertEqual(updated['board_url'], formal+'?group=all')
+        self.assertEqual(updated['upstream_group'], 'all')
+        self.assertEqual(updated['contest_type'], 'provincial')
+        self.assertFalse(updated['reveal'])
+        self.assertEqual(self.store.station('liaoning')['media'], before['media'])
+        self.assertEqual(updated['room'], before['room'])
+        domestic = 'https://board.xcpcio.com/provincial-contest/2026/liaoning?group=all'
+        self.assertEqual(server.board_source(formal+'?group=all')[0], server.board_source(domestic)[0])
+        self.assertEqual(server.board_source(formal)[2], 'official')
+        restored = server.Store(self.temp.name).station('liaoning')
+        self.assertEqual(restored['board_url'], formal+'?group=all')
+        self.assertEqual(restored['media'], before['media'])
 
 
 if __name__=='__main__':

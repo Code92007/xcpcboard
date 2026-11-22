@@ -2,11 +2,13 @@ import copy
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import gzip
+from io import BytesIO
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 import server
 
@@ -32,6 +34,50 @@ def board(data, sec=20000, **options):
 
 
 class IccpcTests(unittest.TestCase):
+    def test_unpublished_page_provides_schedule_then_poll_loads_real_board(self):
+        uid = PATH.split(':')[1]
+        data_url = 'https://rank.iccpc.cn/upload/outrank_attach/' + uid + '/rank.json'
+        boot = dict(UUID=uid, HasRank=False, Outrank=dict(uuid=uid, title='长春', is_warmup=False,
+                    start_time='2026-10-18T01:00:00Z', end_time='2026-10-18T06:00:00Z'))
+        page = BytesIO(('<script>window.OR_BOOT=' + json.dumps(boot) + ';window.OR_ME=null;</script>').encode())
+        payload = BytesIO(json.dumps(fixture()).encode())
+        payload.headers = {}
+        with tempfile.TemporaryDirectory() as temp:
+            store = server.Store(temp)
+            saved = store.config_path.read_bytes()
+            replies = [HTTPError(data_url, 404, 'Not Found', {}, None), page, payload]
+            with patch.object(store.fetcher.opener, 'open', side_effect=replies) as request:
+                store.refresh(store.station('changchun'))
+                pending = store.board('changchun')
+                self.assertIsNone(pending['board'])
+                self.assertTrue(pending['health']['awaiting_publication'])
+                self.assertEqual(pending['health']['error'], '')
+                self.assertEqual((pending['station']['start_time'], pending['station']['end_time']), (START, START+18000))
+                self.assertNotIn(server.source_key(PATH), store.raw)
+                self.assertFalse(list(Path(temp).glob('*.json.gz')))
+                store.refresh(store.station('changchun'))
+            published = store.board('changchun')
+            self.assertEqual(len(published['board']['teams']), 2)
+            self.assertFalse(published['health'].get('awaiting_publication', False))
+            self.assertEqual(published['health']['error'], '')
+            self.assertEqual(store.config_path.read_bytes(), saved)
+            self.assertEqual([c.args[0].full_url for c in request.call_args_list],
+                             [data_url, URL, data_url])
+
+    def test_404_without_confirmed_unpublished_page_remains_an_error(self):
+        for page_state in [ValueError('invalid page'), dict(has_rank=True)]:
+            with self.subTest(page_state=page_state), tempfile.TemporaryDirectory() as temp:
+                store = server.Store(temp)
+                key = server.source_key(PATH)
+                store.health[key] = dict(awaiting_publication=True, error='')
+                with patch.object(store.fetcher, 'get', side_effect=HTTPError(URL, 404, 'Not Found', {}, None)), \
+                     patch.object(store.fetcher, 'iccpc_listing', side_effect=page_state if isinstance(page_state, Exception) else None,
+                                  return_value=page_state):
+                    store.refresh(store.station('changchun'))
+                result = store.board('changchun')
+                self.assertFalse(result['health']['awaiting_publication'])
+                self.assertIn('404', result['health']['error'])
+
     def test_seat_uses_full_team_number_when_room_is_only_a_zone(self):
         d = fixture(3)
         d['team'][0].update(team_id='#cpc1002_A01', room='A')

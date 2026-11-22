@@ -11,10 +11,14 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import threading
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from email.utils import parsedate_to_datetime
+from io import BytesIO
 from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
@@ -22,6 +26,7 @@ from urllib.parse import parse_qs, urlsplit, unquote, urlencode
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from codeforces import Ratings, clean_bindings
 from public_import import plan_import
+from players import Players, Conflict, observation_id, bound_candidates, representative_team, regional_best, medal_cutoffs, star_medal
 
 ROOT = Path(__file__).resolve().parent
 POLL = max(10, int(os.getenv('POLL_SECONDS', '15')))
@@ -39,10 +44,20 @@ GIRLS_STATION = dict(id='girls', title='CCPC 女生赛',
 NANJING_STATION = dict(id='nanjing', title='ICPC 南京',
                        board_url='https://board.xcpcio.com/icpc/51st/nanjing?group=official',
                        room='', freeze_after=4, reveal=False, profiles={})
-LESHAN_STATION = dict(id='leshan', title='CCPC 乐山（热身赛，正赛待发布）',
-                      board_url='https://rank.iccpc.cn/r/a3bce2bc-1c4d-4b81-af38-fa51badaeec2',
+LESHAN_STATION = dict(id='leshan', title='CCPC 乐山',
+                      board_url='https://rank.iccpc.cn/r/6503f86d-8281-4d33-9da0-b41e6fff4726',
                       warmup_board_url='https://rank.iccpc.cn/r/a3bce2bc-1c4d-4b81-af38-fa51badaeec2',
-                      room='', freeze_after=4, reveal=False, archive_mode='current', profiles={})
+                      room='', freeze_after=4, reveal=False, archive_mode='auto', profiles={})
+SHENYANG_STATION = dict(id='shenyang', title='ICPC 沈阳',
+                        board_url='https://board.xcpcio.com/icpc/51st/shenyang?group=official',
+                        room='', freeze_after=4, reveal=False, archive_mode='auto', profiles={})
+JINGZHOU_STATION = dict(id='jingzhou', title='CCPC 荆州',
+                       board_url='https://rank.iccpc.cn/r/a2a73311-951a-498c-b5f1-2e6bcc81de36',
+                       room='', freeze_after=4, reveal=False, archive_mode='auto', profiles={})
+XIAMEN_STATION = dict(id='xiamen', title='CCPC 厦门',
+                     board_url='https://rank.iccpc.cn/r/1989b4be-6119-4676-86bd-3fb465f558ca',
+                     warmup_board_url='https://rank.iccpc.cn/r/ac42d11a-2067-4a9f-a3d1-d70b7d26c708',
+                     room='', freeze_after=4, reveal=False, archive_mode='auto', profiles={})
 AC = {'AC', 'OK', 'CORRECT', 'ACCEPTED'}
 PENDING = {'PD', 'PENDING', 'WAITING', 'COMPILING', 'JUDGING', 'FROZEN'}
 REJECTED = {'WA', 'WRONG_ANSWER', 'RJ', 'REJECTED', 'INCORRECT', 'NO', 'NO_OUTPUT',
@@ -72,9 +87,9 @@ def epoch(value):
     return datetime.fromisoformat(str(value).replace('Z', '+00:00')).timestamp()
 
 
-def entries(data):
+def entries(data, id_field='team_id'):
     if isinstance(data, list):
-        return [dict(v, id=v.get('id', v.get('team_id', v.get('submission_id', str(i))))) for i, v in enumerate(data)]
+        return [dict(v, id=v.get('id', v.get(id_field, str(i)))) for i, v in enumerate(data)]
     if isinstance(data, dict):
         return [dict(v, id=v.get('id', k)) for k, v in data.items()]
     raise ValueError('榜单数据应为数组或对象')
@@ -95,19 +110,32 @@ def board_source(value):
             raise ValueError('CCPC 榜单链接应为 https://rank.iccpc.cn/r/榜单ID')
         uid = match[1].lower()
         return 'iccpc:' + uid, 'https://rank.iccpc.cn/r/' + uid, 'official'
-    if u.netloc != 'board.xcpcio.com':
-        raise ValueError('支持 board.xcpcio.com 和 rank.iccpc.cn 的榜单链接')
+    if u.netloc == 'xcpcio.com' and path.startswith('board/'):
+        path = path[6:]
+        board_base = 'https://xcpcio.com/board/'
+    elif u.netloc == 'board.xcpcio.com':
+        board_base = 'https://board.xcpcio.com/'
+    else:
+        raise ValueError('支持 board.xcpcio.com、xcpcio.com/board 和 rank.iccpc.cn 的榜单链接')
     if path.startswith('data/'):
         path = path[5:]
     path = re.sub(r'/config\.json$', '', path)
     if not re.fullmatch(r'[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)+', path):
         raise ValueError('榜单路径格式不正确')
     group = parse_qs(u.query).get('group', ['official'])[0][:80]
-    return path, f'https://board.xcpcio.com/{path}?group={group}', group
+    return path, f'{board_base}{path}?group={group}', group
 
 
 def source_key(path):
     return hashlib.sha256(path.encode()).hexdigest()[:20]
+
+
+def contest_type(station):
+    selected = station.get('contest_type', 'auto')
+    if selected in ('regional', 'provincial'):
+        return selected
+    path = board_source(station.get('board_url', ''))[0]
+    return 'provincial' if path.startswith('provincial-contest/') else 'regional'
 
 
 def warmup_path(path):
@@ -324,7 +352,7 @@ def build_board(raw, station, now=None, *, full_events=False):
               for i, p in enumerate(c.get('problem_id', []))]
     problems = [dict(id=str(p['id']), label=str(p.get('label', p['id'])), accepted=0,
                      color=p.get('balloon_color', {}).get('background_color', '#e6e9ef')) for p in ps]
-    runs = entries(raw['runs'])
+    runs = entries(raw['runs'], 'submission_id')
     if not problems and runs:
         raise ValueError('未找到题目信息')
     pmap = {p['id']: i for i, p in enumerate(problems)}
@@ -569,28 +597,124 @@ class Fetcher:
         self.cache = {}
         self.opener = build_opener(NoRedirect)
         self.lock = threading.Lock()
+        self.request_locks = {}
+        self.xcpcio_origin = 'https://board.xcpcio.com/data/'
+        self.iccpc_listings = {}
+        self.started_at = time.time()
+        self.traffic = {}
+
+    def record(self, url, **counts):
+        with self.lock:
+            row = self.traffic.setdefault(urlsplit(url).netloc, {})
+            for name, count in counts.items():
+                row[name] = row.get(name, 0) + count
+
+    def traffic_snapshot(self):
+        with self.lock:
+            return dict(since=self.started_at, origins=copy.deepcopy(self.traffic))
+
+    def read_response(self, response, url, limit):
+        content = response.read(limit + 1)
+        self.record(url, wire_bytes=len(content))
+        if len(content) > limit:
+            raise ValueError('上游数据超过大小限制')
+        encoding = getattr(response, 'headers', {}).get('Content-Encoding', '').lower()
+        if encoding == 'gzip':
+            with gzip.GzipFile(fileobj=BytesIO(content)) as stream:
+                content = stream.read(limit + 1)
+        elif encoding not in ('', 'identity'):
+            raise ValueError('上游返回了不支持的压缩格式')
+        if len(content) > limit:
+            raise ValueError('上游解压数据超过大小限制')
+        self.record(url, decoded_bytes=len(content))
+        return content
+
+    def iccpc_listing(self, path):
+        """Read public page metadata to distinguish an unpublished board from a broken URL."""
+        if not re.fullmatch(r'iccpc:[0-9a-f-]{36}', path):
+            raise ValueError('不支持的数据源')
+        with self.lock:
+            cached = self.iccpc_listings.get(path)
+        if cached and time.time() - cached['time'] < 60:
+            return cached['data']
+        uid = path.split(':')[1]
+        request = Request('https://rank.iccpc.cn/r/' + uid,
+                          headers={'User-Agent': 'Wannafly-XCPCBoard/2.0', 'Accept': 'text/html', 'Accept-Encoding': 'gzip'})
+        self.record(request.full_url, requests=1)
+        with self.opener.open(request, timeout=12) as response:
+            content = self.read_response(response, request.full_url, 2 * 1024 * 1024)
+        page = content.decode('utf-8')
+        marker = re.search(r'\bwindow\.OR_BOOT\s*=\s*', page)
+        if not marker:
+            raise ValueError('CCPC 页面元数据缺失')
+        boot, _ = json.JSONDecoder().raw_decode(page[marker.end():])
+        contest = boot.get('Outrank', {})
+        if (boot.get('UUID') != uid or contest.get('uuid') != uid
+                or type(boot.get('HasRank')) is not bool or type(contest.get('is_warmup')) is not bool):
+            raise ValueError('CCPC 页面赛事信息不匹配')
+        dates = [datetime.fromisoformat(contest[k].replace('Z', '+00:00')) for k in ['start_time', 'end_time']]
+        if any(d.tzinfo is None for d in dates) or dates[1] <= dates[0]:
+            raise ValueError('CCPC 页面赛程格式不正确')
+        data = dict(title=str(contest.get('title', ''))[:200], start=dates[0].timestamp(),
+                    end=dates[1].timestamp(), is_warmup=contest['is_warmup'], has_rank=boot['HasRank'])
+        with self.lock:
+            self.iccpc_listings[path] = dict(data=data, time=time.time())
+        return data
 
     def get(self, url, ttl=0):
         if not url.startswith('https://board.xcpcio.com/data/') and not re.fullmatch(r'https://rank\.iccpc\.cn/upload/outrank_attach/[0-9a-f-]{36}/rank\.json', url) and url != 'https://cpc.csgrandeur.cn/upload/outrank_attach/88998553-ce66-46ec-a062-1beb357d774c/rank.json':
             raise ValueError('不支持的数据源')
+        primary = 'https://board.xcpcio.com/data/'
+        international = 'https://xcpcio.com/board/data/'
+        if not url.startswith(primary):
+            return self._get(url, ttl)
+        suffix = url[len(primary):]
+        with self.lock:
+            preferred = self.xcpcio_origin
+        origins = [preferred, international if preferred == primary else primary]
+        for index, origin in enumerate(origins):
+            try:
+                data = self._get(origin + suffix, ttl)
+            except HTTPError as exc:
+                if index == 0 and exc.code == 403:
+                    continue
+                raise
+            with self.lock:
+                changed = self.xcpcio_origin != origin
+                self.xcpcio_origin = origin
+            if changed:
+                LOG.info('XCPCIO data origin switched to %s after HTTP 403', origin)
+            return data
+
+    def _get(self, url, ttl):
+        with self.lock:
+            guard = self.request_locks.setdefault(url, threading.Lock())
+        with guard:
+            return self._fetch(url, ttl)
+
+    def _fetch(self, url, ttl):
+        # Each official origin has its own validators and cached response.
         with self.lock:
             old = self.cache.get(url)
         if old and time.time() - old['time'] < ttl:
             return old['data']
-        headers = {'User-Agent': 'Wannafly-XCPCBoard/2.0 (15s cached spectator board)', 'Accept': 'application/json'}
+        headers = {'User-Agent': 'Wannafly-XCPCBoard/2.0 (cached spectator board)',
+                   'Accept': 'application/json', 'Accept-Encoding': 'gzip'}
         if old:
             headers.update(old['validators'])
+        self.record(url, requests=1)
         try:
             with self.opener.open(Request(url, headers=headers), timeout=12) as r:
-                content = r.read(32 * 1024 * 1024 + 1)
-                if len(content) > 32 * 1024 * 1024:
-                    raise ValueError('上游数据超过大小限制')
+                content = self.read_response(r, url, 32 * 1024 * 1024)
                 data = json.loads(content)
+                self.record(url, downloaded=1)
                 validators = {}
                 for key, target in [('ETag', 'If-None-Match'), ('Last-Modified', 'If-Modified-Since')]:
                     if r.headers.get(key):
                         validators[target] = r.headers[key]
         except HTTPError as exc:
+            self.record(url, **{'not_modified' if exc.code == 304 else 'errors': 1})
+            exc.close()
             if exc.code != 304 or not old:
                 raise
             data, validators = old['data'], old['validators']
@@ -622,20 +746,30 @@ class Store:
         self.payload_cache = {}
         self.preference_cache = {}
         self.health = {}
+        self.refresh_requested = set()
         self.fetcher = Fetcher()
         self.ratings = Ratings(self.directory)
+        self.players = Players(self.directory)
+        self.observation_cache = None
         self.wakeup = threading.Event()
+        self.player_summary_wakeup = threading.Event()
         self.config_path = self.directory / 'config.json'
         if self.config_path.exists():
             self.config = json.loads(self.config_path.read_text())
             if any(s['id'] in ('xian', 'changchun', 'chengdu') for s in self.config['contests']):
                 changed = False
-                for default in [CHENGDU_STATION, WUHAN_STATION, GIRLS_STATION, NANJING_STATION, LESHAN_STATION]:
+                for default in [CHENGDU_STATION, WUHAN_STATION, GIRLS_STATION, NANJING_STATION, LESHAN_STATION,
+                                SHENYANG_STATION, JINGZHOU_STATION, XIAMEN_STATION]:
                     if not any(s['id'] == default['id'] for s in self.config['contests']):
                         self.config['contests'].append(copy.deepcopy(default))
                         changed = True
                 for station in self.config['contests']:
-                    if (station['id'] == 'leshan' and station['board_url'] == LESHAN_STATION['board_url']
+                    if (station['id'] == 'xiamen' and station['board_url'] in (
+                            XIAMEN_STATION['board_url'], XIAMEN_STATION['warmup_board_url'])
+                            and 'warmup_board_url' not in station):
+                        station['warmup_board_url'] = XIAMEN_STATION['warmup_board_url']
+                        changed = True
+                    if (station['id'] == 'leshan' and station['board_url'] == LESHAN_STATION['warmup_board_url']
                             and 'archive_mode' not in station):
                         station['archive_mode'] = 'current'
                         changed = True
@@ -646,7 +780,8 @@ class Store:
                 dict(id='xian', title='ICPC 西安', board_url='https://board.xcpcio.com/icpc/51st/xian-warmup?group=official', room='', freeze_after=4, reveal=False, profiles={}),
                 dict(id='changchun', title='CCPC 长春', board_url='https://rank.iccpc.cn/r/8a3a28e3-f6b3-4a58-b4ac-fa8039fb2c72', room='', freeze_after=4, reveal=False, profiles={}),
                 copy.deepcopy(CHENGDU_STATION), copy.deepcopy(WUHAN_STATION), copy.deepcopy(GIRLS_STATION),
-                copy.deepcopy(NANJING_STATION), copy.deepcopy(LESHAN_STATION)]}
+                copy.deepcopy(NANJING_STATION), copy.deepcopy(LESHAN_STATION),
+                copy.deepcopy(SHENYANG_STATION), copy.deepcopy(JINGZHOU_STATION), copy.deepcopy(XIAMEN_STATION)]}
             atomic_json(self.config_path, self.config)
         for station in self.config['contests']:
             path = board_source(station['board_url'])[0]
@@ -727,21 +862,30 @@ class Store:
                 self.config = config
                 self.ratings.request_sync(cf_sync)
 
+    def preference_key(self, station):
+        path = board_source(station['board_url'])[0]
+        key = source_key(path)
+        if path.startswith('iccpc:') and key not in self.raw:
+            parent = board_source(station.get('warmup_board_url', ''))[0]
+            old_key = source_key(parent)
+            if parent and parent != path and self.raw.get(old_key, {}).get('provider') == 'iccpc':
+                return old_key
+        return key
+
     def public_station(self, station):
         path, _, group = board_source(station['board_url'])
-        profile = station.get('profiles', {}).get(source_key(path), {})
+        profile_key = self.preference_key(station)
+        profile = station.get('profiles', {}).get(profile_key, {})
         raw = self.raw.get(source_key(path))
         preview = None
-        if raw is None and path.startswith('iccpc:'):
-            previous = self.previous_path(path)
-            old_key = source_key(previous) if previous else ''
-            old = self.raw.get(old_key)
-            if old and old.get('provider') == 'iccpc':
-                profile = station.get('profiles', {}).get(old_key, {})
-                preview = dict(source=old_key, teams=[
-                    dict(id=iccpc_team_id(t['id']), name=localized(t.get('name', t.get('team_name'))),
-                         organization=localized(t.get('school', t.get('organization'))),
-                         location=iccpc_team_id(t['id'])) for t in entries(old['teams'])])
+        if profile_key != source_key(path):
+            old = self.raw[profile_key]
+            members = raw_member_map(old)
+            preview = dict(source=profile_key, teams=[
+                dict(id=iccpc_team_id(t['id']), name=localized(t.get('name', t.get('team_name'))),
+                     organization=localized(t.get('school', t.get('organization'))),
+                     members=members.get(iccpc_team_id(t['id']), []),
+                     location=iccpc_team_id(t['id'])) for t in entries(old['teams'])])
         start, end = None, None
         if raw:
             def contest_time(field):
@@ -755,6 +899,9 @@ class Store:
                     return parsed.timestamp()
                 return epoch(value)
             start, end = contest_time('start_time'), contest_time('end_time')
+        else:
+            listing = self.health.get(source_key(path), {}).get('listing', {})
+            start, end = listing.get('start'), listing.get('end')
         archive_mode = station.get('archive_mode', 'auto')
         archived = archive_mode == 'past' or (archive_mode == 'auto' and end is not None and end <= time.time())
         links = copy.deepcopy(self.preference_sources(path))
@@ -768,6 +915,7 @@ class Store:
         return {**{k: v for k, v in station.items() if k != 'profiles'}, 'source': source_key(path), 'media': station_media(station),
                 'pinned': station.get('pinned', station['id'] == 'wuhan'), 'start_time': start, 'end_time': end,
                 'archive_mode': archive_mode, 'archived': archived,
+                'contest_type': contest_type(station), 'contest_type_mode': station.get('contest_type', 'auto'),
                 'show_member_names': station.get('show_member_names') is True,
                 'preference_sources': links, 'preference_preview': preview,
                 'upstream_group': group, 'notes': profile.get('notes', {}),
@@ -797,7 +945,7 @@ class Store:
                 station = dict(id=sid, title=sid, board_url='', room='', freeze_after=4, reveal=False, profiles={})
                 config['contests'].append(station)
             previous_path = board_source(station['board_url'])[0]
-            previous_bindings = cf_entries(station.get('profiles', {}).get(source_key(previous_path), {}))
+            previous_bindings = cf_entries(station.get('profiles', {}).get(self.preference_key(station), {}))
             if 'title' in data:
                 station['title'] = str(data['title']).strip()[:80] or sid
             if 'pinned' in data:
@@ -812,6 +960,10 @@ class Store:
                 if data['archive_mode'] not in ('auto', 'current', 'past'):
                     raise ValueError('请选择自动归档、保留在当前赛事或收入往期赛事')
                 station['archive_mode'] = data['archive_mode']
+            if 'contest_type' in data:
+                if data['contest_type'] not in ('auto', 'regional', 'provincial'):
+                    raise ValueError('请选择自动分类、区域赛或省赛')
+                station['contest_type'] = data['contest_type']
             if 'board_url' in data:
                 station['board_url'] = board_source(data['board_url'])[1]
             if 'room' in data:
@@ -846,12 +998,13 @@ class Store:
                 raise ValueError('榜单已切换，请刷新后揭榜')
             if previous_path and path != previous_path:
                 station['reveal'] = False
-            if any(k in data for k in ['notes', 'public_groups', 'default_group', 'cf_bindings', 'cf_binding']):
-                if data.get('source') != key:
+            if any(k in data for k in ['notes', 'public_groups', 'default_group', 'cf_bindings', 'cf_binding', 'team_groups']):
+                profile_key = self.preference_key(station)
+                if data.get('source') != profile_key:
                     raise ValueError('榜单已切换，请刷新后编辑分组和备注')
-                profile = station['profiles'].setdefault(key, {})
+                profile = station['profiles'].setdefault(profile_key, {})
                 if 'cf_bindings' in data or 'cf_binding' in data:
-                    raw = self.raw.get(key)
+                    raw = self.raw.get(profile_key)
                     if not raw:
                         raise ValueError('榜单名单加载后才能绑定 CF 账号')
                     teams = build_board(raw, station)['teams']
@@ -880,6 +1033,30 @@ class Store:
                             raise ValueError('分组格式错误')
                         clean.append(dict(id=gid, name=str(g['name'])[:60], teams=list(dict.fromkeys(str(t)[:100] for t in g['teams']))[:5000]))
                     profile['public_groups'] = clean
+                if 'team_groups' in data:
+                    change = data['team_groups']
+                    if not isinstance(change, dict) or not isinstance(change.get('team'), str):
+                        raise ValueError('队伍分组格式错误')
+                    tid = change['team']
+                    raw = self.raw.get(profile_key)
+                    if not raw or tid not in raw_member_map(raw):
+                        raise ValueError('队伍不存在，请刷新名单')
+                    add, remove = change.get('add', []), change.get('remove', [])
+                    if not all(isinstance(values, list) and len(values) <= 50
+                               and all(isinstance(gid, str) for gid in values) for values in [add, remove]):
+                        raise ValueError('请选择有效的分组')
+                    add, remove = set(add), set(remove)
+                    groups = profile.get('public_groups', [])
+                    known = {g['id'] for g in groups}
+                    if not (add | remove) <= known:
+                        raise ValueError('分组已变更，请刷新后重新选择')
+                    if add & remove:
+                        raise ValueError('不能同时加入和移出同一分组')
+                    for group in groups:
+                        if group['id'] in remove:
+                            group['teams'] = [t for t in group['teams'] if t != tid]
+                        elif group['id'] in add and tid not in group['teams']:
+                            group['teams'].append(tid)
                 if 'default_group' in data:
                     value = str(data['default_group'])
                     if value != 'all' and value not in [g['id'] for g in profile.get('public_groups', [])]:
@@ -890,29 +1067,329 @@ class Store:
             atomic_json(self.config_path, config)
             self.config = config
             self.load(path) if path else None
+            if path and path != previous_path:
+                self.refresh_requested.add(source_key(path))
             if self.previous_path(path):
                 self.load(self.previous_path(path))
             self.inherit_preferences(path)
-            current = self.station(sid).get('profiles', {}).get(key, {})
+            saved = self.station(sid)
+            current = saved.get('profiles', {}).get(self.preference_key(saved), {})
             self.ratings.request_sync(handle for identity, handle in cf_entries(current).items() if identity not in previous_bindings)
         self.wakeup.set()
         return self.public_station(self.station(sid))
 
     def cf_handles(self):
         with self.lock:
-            return list(dict.fromkeys(b['handle'] for s in self.config['contests'] for p in s.get('profiles', {}).values()
-                                      for members in p.get('cf_bindings', {}).values() for b in members))
+            return list(dict.fromkeys([b['handle'] for s in self.config['contests'] for p in s.get('profiles', {}).values()
+                                      for members in p.get('cf_bindings', {}).values() for b in members] + self.players.handles()))
 
     def cf_contests(self):
         return [dict(source=s['source'], start_time=s['start_time'], end_time=s['end_time'],
                      handles=[b['handle'] for members in s['cf_bindings'].values() for b in members])
                 for s in self.stations()]
 
+    def player_observations(self):
+        """Reuse public scoring/freeze rules; no network work in the directory API."""
+        with self.lock:
+            signature = (id(self.config), tuple((k, id(v)) for k, v in self.raw.items()), int(time.time()) // 10)
+            if self.observation_cache and self.observation_cache[0] == signature:
+                return self.observation_cache[1]
+            result = {}
+            for station in self.config['contests']:
+                active = source_key(board_source(station['board_url'])[0])
+                keys = set(station.get('profiles', {})) | {active}
+                previous = self.previous_path(board_source(station['board_url'])[0])
+                if previous:
+                    keys.add(source_key(previous))
+                for key in keys:
+                    raw = self.raw.get(key)
+                    if not raw:
+                        continue
+                    # A retained warmup source must never inherit a formal reveal flag.
+                    settings = station if key == active else {**station, 'reveal': False}
+                    try:
+                        board = build_board(raw, settings)
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                    title = station['title'] + (' · 旧榜单' if key != active else '')
+                    url = station['board_url'] if key == active else (
+                        'https://rank.iccpc.cn/r/' + raw['path'].split(':', 1)[1] if raw['path'].startswith('iccpc:')
+                        else 'https://board.xcpcio.com/' + raw['path'])
+                    bindings = station.get('profiles', {}).get(key, {}).get('cf_bindings', {})
+                    for team in board['teams']:
+                        for member in dict.fromkeys(team.get('members', []) + [b['member'] for b in bindings.get(team['id'], [])]):
+                            oid = observation_id(key, team['id'], member)
+                            result[oid] = dict(id=oid, source=key, station_id=station['id'],
+                                team_id=team['id'], member=member, team_name=team['name'],
+                                school=team['organization'], title=title, board_url=url,
+                                start=board['start'], rank=team['ranks'].get('official'),
+                                solved=team['solved'], penalty=team['penalty'],
+                                medal=team.get('medal', ''), final=board['state']=='finished' and not board['frozen'],
+                                frozen=board['frozen'], state=board['state'],
+                                handles=[b['handle'] for b in bindings.get(team['id'], []) if b['member']==member],
+                                official='official' in team['groups'] and 'unofficial' not in team['groups'],
+                                current_source=key==active)
+            self.observation_cache = (signature, result)
+            return result
+
+    def player_candidates(self, query):
+        q = query.get('q', [''])[0].casefold()[:200]
+        players = self.players.all(True)
+        observations = self.player_observations()
+        owner = {a['id']:p['id'] for p in players for a in p['appearances']}
+        if query.get('bound_unlisted', [''])[0] == '1':
+            users = self.ratings.snapshot([h for a in observations.values() for h in a['handles']] +
+                                          [h for p in players for h in p['handles']])
+            candidates = bound_candidates(observations, players, users)
+        else:
+            candidates = [{**a, 'player_id':owner.get(a['id'], '')} for a in observations.values()]
+        def searchable(candidate):
+            records = candidate.get('appearances', [candidate])
+            return ' '.join([*(value for a in records for value in [a['member'], a['school'], a['team_name'], *a['handles']]),
+                             *(a.get('handle', '') for a in candidate.get('accounts', []))]).casefold()
+        rows = [a for a in candidates if all(word in searchable(a) for word in q.split())]
+        rows.sort(key=lambda a: (-(a['start'] or 0), a['school'], a['member'], a['team_id']))
+        return dict(candidates=rows[:500], total=len(rows))
+
+    def player_rows(self, admin=False):
+        observations = self.player_observations()
+        players = [p for p in self.players.all(admin) if admin or p['handles']]
+        users = self.ratings.snapshot(h for p in players for h in p['handles'])
+        for p in players:
+            p['accounts'] = [dict(configured_handle=h, **users.get(h.casefold(), {})) for h in p['handles']]
+            p['appearances'] = [{**a, **observations.get(a['id'], {})} for a in p['appearances']]
+            p['appearances'].sort(key=lambda a: -(a.get('start') or 0))
+            p.setdefault('summary', dict(cpc_id='', official=[None]*3, star=[None]*3))
+            if p['summary'].get('official_source')=='board':
+                # These are explicitly partial local totals, kept separate from the backup.
+                final = [a for a in p['appearances'] if a.get('final') and a.get('official') and a.get('current_source')]
+                p['summary']['official'] = [sum(a.get('medal')==m for a in final) for m in ['gold','silver','bronze']] if final else [None]*3
+            p['rating'] = max((a['rating'] for a in p['accounts'] if isinstance(a.get('rating'), int)), default=None)
+            p['max_rating'] = max((a['max_rating'] for a in p['accounts'] if isinstance(a.get('max_rating'), int)), default=None)
+        return players
+
+    def player_catalog(self, query, admin=False):
+        archived = admin and query.get('archived', [''])[0] == '1'
+        players = [p for p in self.player_rows(admin) if p['handles'] and p['archived'] == archived]
+        schools = sorted({p['school'] for p in players if p['school']})
+        q, school = query.get('q', [''])[0].casefold()[:200], query.get('school', [''])[0]
+        rows = [p for p in players if (not school or p['school']==school) and all(
+            word in ' '.join([p['name'], p['school'], *p['aliases'], *p['handles'],
+                              *(a.get('handle', '') for a in p['accounts'])]).casefold() for word in q.split())]
+        order = query.get('sort', ['rating'])[0]
+        if order == 'name':
+            rows.sort(key=lambda p:(p['name'], p['id']))
+        else:
+            field = 'max_rating' if order=='max_rating' else 'updated_at' if order=='updated' else 'rating'
+            rows.sort(key=lambda p:(-(p.get(field) if p.get(field) is not None else -1), p['name'], p['id']))
+        return dict(players=[{k:v for k,v in p.items() if k!='appearances'} | {'appearance_count':len(p['appearances'])}
+                             for p in rows],
+                    total=len(rows), total_players=len(players), schools=schools)
+
+    def player_detail(self, pid, admin=False):
+        return next((p for p in self.player_rows(admin) if p['id']==pid), None)
+
+    def cpc_summary(self, data):
+        # Medal totals come directly from the summary, without adding local awards.
+        value = str(data.get('cpc_id', '')).strip()
+        if value.startswith('https://cpcfinder.com/student/'):
+            value = urlsplit(value).path.split('/')[-1]
+        if value:
+            if not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', value):
+                raise ValueError('请填写有效的 CPC Finder 选手链接或 ID')
+            url = 'https://cpcfinder.com/api/student/' + value
+        else:
+            url = 'https://cpcfinder.com/api/student?' + urlencode(dict(
+                name=data.get('name', ''), school=data.get('school', ''), current=1, pageSize=100))
+        try:
+            request = Request(url, headers={'User-Agent':'Wannafly-XCPCBoard/2.0', 'Accept':'application/json'})
+            with build_opener(NoRedirect).open(request, timeout=8) as response:
+                content = response.read(1024*1024+1)
+            if len(content)>1024*1024:
+                raise ValueError('CPC Finder 返回内容过大')
+            rows = json.loads(content).get('data')
+        except (OSError, ValueError) as error:
+            raise ValueError('CPC Finder 摘要暂不可用，请稍后重试') from error
+        if isinstance(rows, dict):
+            rows = [rows]
+        norm = lambda v: ''.join(unicodedata.normalize('NFKC', str(v)).split()).casefold()
+        matches = [r for r in rows or [] if isinstance(r, dict) and norm(r.get('name'))==norm(data.get('name'))
+                   and norm(r.get('schoolName'))==norm(data.get('school'))]
+        if len(matches)!=1:
+            raise ValueError('没有唯一的同名同校摘要，请核对姓名、学校及 CPC Finder 选手 ID')
+        row = matches[0]
+        if value and row.get('studentId')!=value:
+            raise ValueError('CPC Finder 返回的选手身份不匹配')
+        counts = [row.get(k) for k in ['goldCount', 'silverCount', 'bronzeCount']]
+        if any(type(n) is not int or not 0<=n<=1000 for n in counts):
+            raise ValueError('CPC Finder 未提供有效的金银铜汇总')
+        return dict(cpc_id=row['studentId'], official=counts, cpc_updated_at=time.time())
+
+    def cpc_awards(self, cpc_id):
+        if not isinstance(cpc_id,str) or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',cpc_id):
+            raise ValueError('CPC Finder 选手 ID 格式错误')
+        request = Request('https://cpcfinder.com/api/student/'+cpc_id+'/awards',
+                          headers={'User-Agent':'Wannafly-XCPCBoard/2.0','Accept':'application/json'})
+        try:
+            with build_opener(NoRedirect).open(request,timeout=8) as response:
+                content = response.read(2*1024*1024+1)
+            if len(content)>2*1024*1024:
+                raise ValueError('返回内容过大')
+            awards = json.loads(content).get('data')
+            if not isinstance(awards,list) or len(awards)>5000:
+                raise ValueError('返回格式错误')
+            return awards
+        except (OSError,ValueError) as exc:
+            raise ValueError('CPC Finder 代表队名暂不可用，请稍后重试') from exc
+
+    def cpc_contest_cutoffs(self, contest_id, total=0, official_total=0):
+        if type(contest_id) is not int or contest_id<=0:
+            raise ValueError('赛事 ID 无效')
+        now=time.time()
+        cached=self.players.cached_medal_cutoffs(contest_id,now)
+        if cached and (not total or cached['total_teams']==total) and (not official_total or cached['official_teams']==official_total):
+            return cached
+        request=Request('https://cpcfinder.com/api/contest/'+str(contest_id)+'/awards',
+                        headers={'User-Agent':'Wannafly-XCPCBoard/2.0','Accept':'application/json'})
+        with build_opener(NoRedirect).open(request,timeout=10) as response:
+            content=response.read(8*1024*1024+1)
+        if len(content)>8*1024*1024:raise ValueError('赛事榜单过大')
+        teams=json.loads(content).get('data')
+        if not isinstance(teams,list):raise ValueError('赛事榜单格式错误')
+        result=medal_cutoffs(teams,total,official_total)
+        self.players.save_medal_cutoffs(contest_id,result,now)
+        return result
+
+    def cpc_representative_team(self, cpc_id, extra_sources=()):
+        awards={}
+        for source in [dict(cpc_id=cpc_id),*extra_sources]:
+            for award in self.cpc_awards(source['cpc_id']):
+                if not isinstance(award,dict):continue
+                key=(award.get('contestId'),award.get('teamId'))
+                if None in key:key=('award',award.get('awardId'))
+                if key not in awards or award.get('official') is True:
+                    awards[key]=award
+        awards=list(awards.values());counts=[0,0,0];pending=0
+        for award in awards:
+            if award.get('official') is not False:continue
+            try:
+                cutoffs=self.cpc_contest_cutoffs(award.get('contestId'),award.get('totalTeams',0),award.get('totalOfficialTeams',0))
+                medal=star_medal(award.get('rank'),cutoffs)
+                if medal is None:raise ValueError('打星排名缺失')
+                if medal<3:counts[medal]+=1
+            except (OSError,ValueError,sqlite3.Error):
+                pending+=1
+        official=[sum(a.get('official') is True and a.get('medalType')==m for a in awards) for m in ['GOLD','SILVER','BRONZE']]
+        return {**representative_team(awards),'regional_best':regional_best(awards),
+                'star':counts,'star_pending':pending,'official':official}
+
+    def refresh_player_summary(self, pid, now=None):
+        now = time.time() if now is None else now
+        candidate = next((p for p in self.players.summary_candidates(include_unlinked=True) if p['id']==pid),None)
+        if not candidate:
+            return dict(ok=True,skipped=True)
+        output,errors = {},[]
+        try:
+            if not candidate['summary'].get('cpc_id'):
+                result = self.cpc_summary(dict(name=candidate['name'], school=candidate['school']))
+                if not self.players.link_cpc_summary(candidate, result, now):
+                    return dict(ok=True, skipped=True)
+                output['linked'] = True
+                candidate = next((p for p in self.players.summary_candidates() if p['id']==pid), None)
+                if not candidate:
+                    return dict(ok=True, skipped=True)
+            sources=candidate['cpc_sources']
+            results=[result] if output.get('linked') else [self.cpc_summary(dict(name=candidate['name'],school=source['school'],cpc_id=source['cpc_id'])) for source in sources]
+            result=results[0]
+        except (ValueError,OSError,sqlite3.Error) as exc:
+            self.players.record_summary_attempt(pid,str(exc),now)
+            LOG.warning('Player summary refresh %s failed: %s',pid,str(exc)[:240])
+            return dict(ok=False,error=str(exc)[:240])
+        if candidate['summary'].get('official_source')=='cpcfinder' and len(sources)==1:
+            try:
+                output.update(self.players.update_cpc_summary(candidate,result['official'],now) or dict(skipped=True))
+            except (ValueError,sqlite3.Error) as exc:
+                errors.append(str(exc))
+        try:
+            team = self.cpc_representative_team(candidate['summary']['cpc_id'],sources[1:])
+            if candidate['summary'].get('official_source')=='cpcfinder' and len(sources)>1:
+                output.update(self.players.update_cpc_summary(candidate,team['official'],now) or dict(skipped=True))
+            if self.players.update_representative_team(candidate,team,now):
+                output['representative_team'] = team['name']
+                output['regional_best'] = team.get('regional_best')
+            if 'star' in team:
+                self.players.update_star_summary(candidate,team['star'],team.get('star_pending',0),now)
+                output['star']=team['star']
+                if team.get('star_pending'):errors.append(str(team['star_pending'])+' 场打星成绩待核对')
+        except (ValueError,OSError,sqlite3.Error) as exc:
+            errors.append(str(exc))
+        error = '; '.join(errors)[:240]
+        self.players.record_summary_attempt(pid,error,now)
+        if error:
+            LOG.warning('Player summary refresh %s failed: %s',pid,error)
+        return dict(ok=not errors,**output,**(dict(error=error) if error else {}))
+
+    def player_summary_worker(self):
+        """Discover missing CPC identities and refresh CF players serially."""
+        while True:
+            due = []
+            try:
+                now = time.time()
+                due = [p for p in self.players.summary_candidates(include_unlinked=True)
+                       if (not p['summary'].get('cpc_id') or now-p['team_updated_at']>=86400 or p['summary'].get('star_pending',0)>0 or (
+                           p['summary'].get('official_source')=='cpcfinder'
+                           and now-p['summary'].get('cpc_updated_at',0)>=86400))
+                       and now-p['attempted_at']>=3600]
+                due.sort(key=lambda p:p['summary'].get('cpc_updated_at',0))
+                if due:
+                    self.refresh_player_summary(due[0]['id'],now)
+            except Exception:
+                LOG.exception('Player summary worker failed; retaining existing data')
+            self.player_summary_wakeup.wait(2 if due else 60)
+            self.player_summary_wakeup.clear()
+
+    def save_player(self, data):
+        if data.get('action') == 'archive':
+            with self.lock:
+                ids = self.players.set_archived(data.get('players'), data.get('archived'))
+                self.payload_cache.clear()
+                if not data['archived']:
+                    self.ratings.request_sync(h for p in self.players.all(True) if p['id'] in ids for h in p['handles'])
+                    self.player_summary_wakeup.set()
+            return dict(ok=True, updated=ids)
+        if data.get('action')=='cpc_summary':
+            candidate=next((p for p in self.players.summary_candidates() if p['id']==data.get('id')),None)
+            value=str(data.get('cpc_id','')).removeprefix('https://cpcfinder.com/student/')
+            if (candidate and len(candidate['cpc_sources'])>1 and value==candidate['summary']['cpc_id']
+                    and data.get('name')==candidate['name'] and data.get('school')==candidate['school']):
+                for source in candidate['cpc_sources']:
+                    self.cpc_summary(dict(name=candidate['name'],school=source['school'],cpc_id=source['cpc_id']))
+                highlights=self.cpc_representative_team(value,candidate['cpc_sources'][1:])
+                return dict(cpc_id=value,official=highlights['official'],cpc_updated_at=time.time())
+            return self.cpc_summary(data)
+        with self.lock:
+            handles = data.get('handles', [])
+            if isinstance(handles, list) and all(isinstance(h, str) for h in handles):
+                users = self.ratings.snapshot(self.players.handles() + handles)
+                canonical = lambda h: users.get(h.casefold(), {}).get('handle', h).casefold()
+                wanted = {canonical(h) for h in handles}
+                for other in self.players.all(True):
+                    if other['id'] != data.get('id') and wanted.intersection(canonical(h) for h in other['handles']):
+                        raise Conflict('该 CF 账号或历史名称已关联其他选手')
+            pid = self.players.save(data, self.player_observations())
+            player = self.player_detail(pid, True)
+            self.ratings.request_sync(player['handles'])
+            self.payload_cache.clear()
+            self.player_summary_wakeup.set()
+            return self.player_detail(pid, True)
+
     def import_public(self, sid, data):
         with self.lock:
             target = self.board(sid)
-            if data.get('source') != target['station']['source']:
+            if data.get('source') != self.preference_key(self.station(sid)):
                 raise ValueError('目标榜单已切换，请重新预览导入')
+            if not target['board'] and target['station']['preference_preview']:
+                target['board'] = dict(teams=target['station']['preference_preview']['teams'])
             if not target['board']:
                 raise ValueError('目标榜单名单尚未加载')
             requests, names = data.get('sources'), data.get('groups')
@@ -929,9 +1406,11 @@ class Store:
             for station in self.stations():
                 if station['id'] not in requested:
                     continue
-                if station['source'] != requested[station['id']]:
+                if self.preference_key(self.station(station['id'])) != requested[station['id']]:
                     raise ValueError('来源榜单已切换，请重新预览导入')
                 source = self.board(station['id'])
+                if not source['board'] and source['station']['preference_preview']:
+                    source['board'] = dict(teams=source['station']['preference_preview']['teams'])
                 if not source['board']:
                     raise ValueError('来源榜单名单尚未加载：' + station['title'])
                 sources.append(source)
@@ -942,6 +1421,42 @@ class Store:
             if result['applied']:
                 result['station'] = self.update(sid, dict(source=data['source'], **{k:plan[k] for k in ['notes', 'public_groups', 'cf_bindings']}))
             return result
+
+    def sync_interval(self, station, now=None):
+        """Poll live scores promptly; leave stable historical boards alone."""
+        now = time.time() if now is None else now
+        start, end = station.get('start_time'), station.get('end_time')
+        if start is None:
+            interval = 60
+        elif now < start - 3600:
+            interval = 600
+        elif now < start - 300:
+            interval = 60
+        elif end is None or now < end:
+            interval = POLL
+        elif now < end + 3600:
+            interval = 60
+        elif now < end + 86400:
+            interval = 900
+        else:
+            interval = 21600
+        health = self.health.get(station.get('source'), {})
+        errors = health.get('consecutive_errors', 0)
+        if errors:
+            interval = max(interval, min(900, POLL * 2 ** min(errors, 6)))
+        return max(POLL, interval)
+
+    def refresh_due(self, station, now=None):
+        now = time.time() if now is None else now
+        with self.lock:
+            key = station['source']
+            health = self.health.get(key, {})
+            if key in self.refresh_requested:
+                return True
+            if now < health.get('retry_at', 0):
+                return False
+            last = health.get('last_attempt', health.get('last_success', 0))
+            return not last or now - last >= self.sync_interval(station, now)
 
     def refresh(self, station):
         path = board_source(station['board_url'])[0]
@@ -954,21 +1469,41 @@ class Store:
             return
         try:
             with self.lock:
+                self.refresh_requested.discard(key)
                 self.health.setdefault(key, {})['checking'] = True
             if path.startswith('iccpc:'):
-                raw = iccpc_raw(self.fetcher.get('https://rank.iccpc.cn/upload/outrank_attach/' + path.split(':')[1] + '/rank.json'), path)
+                try:
+                    payload = self.fetcher.get('https://rank.iccpc.cn/upload/outrank_attach/' + path.split(':')[1] + '/rank.json')
+                except HTTPError as exc:
+                    with self.lock:
+                        has_snapshot = key in self.raw
+                    if exc.code != 404 or has_snapshot:
+                        raise
+                    try:
+                        listing = self.fetcher.iccpc_listing(path)
+                    except Exception:
+                        raise exc
+                    if listing['has_rank']:
+                        raise
+                    if exc.fp is not None:
+                        exc.close()
+                    with self.lock:
+                        self.health[key] = dict(awaiting_publication=True, listing=listing,
+                                                error='', last_attempt=time.time(), checking=False)
+                    return
+                raw = iccpc_raw(payload, path)
             else:
                 base = f'https://board.xcpcio.com/data/{path}/'
                 c = self.fetcher.get(base + 'config.json', ttl=60)
                 with ThreadPoolExecutor(max_workers=3) as pool:
-                    ft = pool.submit(self.fetcher.get, base + 'team.json', 60)
+                    ft = pool.submit(self.fetcher.get, base + 'team.json', 300)
                     fr = pool.submit(self.fetcher.get, base + 'run.json')
                     org = c.get('organizations', [])
                     if isinstance(org, dict) and 'url' in org:
                         # DataItem URLs must remain local to this contest directory.
                         if not re.fullmatch(r'[A-Za-z0-9_-]+\.json', org['url']):
                             raise ValueError('不支持的学校数据路径')
-                        org = self.fetcher.get(base + org['url'], ttl=300)
+                        org = self.fetcher.get(base + org['url'], ttl=3600)
                     raw = dict(path=path, config=c, teams=ft.result(), runs=fr.result(), organizations=org, fetched_at=time.time())
             with self.lock:
                 previous = self.raw.get(key)
@@ -988,7 +1523,17 @@ class Store:
         except Exception as exc:
             LOG.warning('Refresh %s failed: %s', path, exc)
             with self.lock:
-                self.health.setdefault(key, {}).update(error=str(exc)[:240], last_attempt=time.time(), checking=False)
+                health = self.health.setdefault(key, {})
+                retry_at = 0
+                if isinstance(exc, HTTPError) and exc.code in (429, 503):
+                    retry = exc.headers.get('Retry-After', '')
+                    try:
+                        retry_at = time.time() + float(retry) if retry.isdigit() else parsedate_to_datetime(retry).timestamp()
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+                health.update(error=str(exc)[:240], last_attempt=time.time(), retry_at=retry_at,
+                              consecutive_errors=health.get('consecutive_errors', 0) + 1,
+                              checking=False, awaiting_publication=False)
         finally:
             guard.release()
 
@@ -1000,9 +1545,11 @@ class Store:
             raw = self.raw.get(key)
             health = copy.deepcopy(self.health.get(key, {}))
         age = max(0, time.time() - health.get('last_success', 0)) if raw else None
-        return dict(station=self.public_station(station), board=build_board(raw, station) if raw else None,
-                    health={**health, 'age': age, 'stale': bool(raw and (health.get('error') or age > POLL * 3)),
-                            'configured': bool(path), 'poll_seconds': POLL}, server_time=time.time())
+        public = self.public_station(station)
+        interval = self.sync_interval(public)
+        return dict(station=public, board=build_board(raw, station) if raw else None,
+                    health={**health, 'age': age, 'stale': bool(raw and (health.get('error') or age > interval * 3)),
+                            'configured': bool(path), 'poll_seconds': interval}, server_time=time.time())
 
     def submissions(self, sid, source, team_id, history_key):
         with self.lock:
@@ -1031,15 +1578,19 @@ class Store:
                     total=len(events), start=b['start'], frozen=b['frozen'], server_time=time.time())
 
     def worker(self):
+        last_log = time.time()
         while True:
             self.wakeup.clear()
             stations = self.stations()
             unique = {s['source']: s for s in stations if s['board_url']}
             with ThreadPoolExecutor(max_workers=4) as pool:
-                list(pool.map(self.refresh, unique.values()))
+                list(pool.map(self.refresh, [s for s in unique.values() if self.refresh_due(s)]))
+            if time.time() - last_log >= 900:
+                LOG.info('Upstream traffic: %s', json.dumps(self.fetcher.traffic_snapshot(), separators=(',', ':')))
+                last_log = time.time()
             self.wakeup.wait(POLL)
 
-    def payload(self, sid, compressed=False):
+    def payload(self, sid, compressed=False, metadata=False):
         # All visitors share scoring, serialization and gzip work. The one-second
         # window also advances start/freeze boundaries when upstream stops pushing.
         with self.lock:
@@ -1048,9 +1599,21 @@ class Store:
             signature = (id(self.config), id(self.raw.get(key)), self.ratings.revision, int(time.time()))
             cached = self.payload_cache.get(sid)
             if not cached or cached[0] != signature:
-                plain = json.dumps(self.board(sid), ensure_ascii=False, separators=(',', ':')).encode()
-                cached = (signature, plain, gzip.compress(plain, compresslevel=5))
+                data = self.board(sid)
+                plain = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode()
+                # A weak validator excludes clock/last-check metadata, while retaining
+                # every visible score, privacy boundary, setting and error change.
+                stable = {**data, 'health': {k:v for k,v in data['health'].items()
+                          if k not in ('age', 'checking', 'last_success', 'last_attempt')}}
+                stable.pop('server_time', None)
+                etag = 'W/"' + hashlib.sha256(json.dumps(stable, ensure_ascii=False, sort_keys=True,
+                                                       separators=(',', ':')).encode()).hexdigest() + '"'
+                headers = {'X-XCPC-Server-Time': str(data['server_time']),
+                           'X-XCPC-Last-Success': str(data['health'].get('last_success', 0))}
+                cached = (signature, plain, gzip.compress(plain, compresslevel=5), etag, headers)
                 self.payload_cache[sid] = cached
+            if metadata:
+                return cached[2 if compressed else 1], cached[3], cached[4]
             return cached[2 if compressed else 1]
 
 
@@ -1061,11 +1624,14 @@ class Handler(BaseHTTPRequestHandler):
         if len(args) > 1 and str(args[1]).startswith(('4', '5')):
             LOG.info('%s %s', self.address_string(), fmt % args)
 
-    def send(self, status, data, mime='application/json; charset=utf-8', encoded_gzip=False):
+    def send(self, status, data, mime='application/json; charset=utf-8', encoded_gzip=False, headers=None):
         body = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode() if not isinstance(data, bytes) else data
         self.send_response(status)
         self.send_header('Content-Type', mime)
-        self.send_header('Cache-Control', 'no-store' if self.path.startswith('/api/') else 'no-cache')
+        self.send_header('Cache-Control', 'private, no-cache' if (headers or {}).get('ETag') else
+                         'no-store' if self.path.startswith('/api/') else 'no-cache')
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'strict-origin-when-cross-origin')
         self.send_header('X-Frame-Options', 'SAMEORIGIN')
@@ -1076,12 +1642,20 @@ class Handler(BaseHTTPRequestHandler):
                 body = gzip.compress(body, compresslevel=5)
             self.send_header('Content-Encoding', 'gzip')
             self.send_header('Vary', 'Accept-Encoding')
-        self.send_header('Content-Length', str(len(body)))
+        if status != 304:
+            self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def send_conditional(self, data, etag, encoded_gzip=False, headers=None):
+        validators = self.headers.get('If-None-Match', '').split(',')
+        unchanged = any(value.strip() == '*' or value.strip().removeprefix('W/') == etag.removeprefix('W/')
+                        for value in validators)
+        self.send(304 if unchanged else 200, b'' if unchanged else data,
+                  encoded_gzip=encoded_gzip and not unchanged, headers={**(headers or {}), 'ETag': etag})
 
     def authorized(self):
         token = self.server.token
@@ -1095,11 +1669,14 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         store = self.server.store
         if path == '/api/contests':
-            self.send(200, {'contests': store.stations(), 'poll_seconds': POLL})
+            data = json.dumps({'contests': store.stations(), 'poll_seconds': POLL},
+                              ensure_ascii=False, separators=(',', ':')).encode()
+            self.send_conditional(data, 'W/"' + hashlib.sha256(data).hexdigest() + '"')
         elif re.fullmatch(r'/api/contests/[a-z0-9-]+', path):
             try:
                 compressed = 'gzip' in self.headers.get('Accept-Encoding', '')
-                self.send(200, store.payload(path.split('/')[-1], compressed), encoded_gzip=compressed)
+                data, etag, headers = store.payload(path.split('/')[-1], compressed, metadata=True)
+                self.send_conditional(data, etag, encoded_gzip=compressed, headers=headers)
             except StopIteration:
                 self.send(404, {'error': '赛站不存在'})
         elif re.fullmatch(r'/api/contests/[a-z0-9-]+/submissions', path):
@@ -1113,14 +1690,32 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(404, {'error': str(exc)})
             except ValueError as exc:
                 self.send(400, {'error': str(exc)})
+        elif path in ['/api/players', '/api/admin/players', '/api/admin/player-candidates']:
+            admin = path.startswith('/api/admin/')
+            if admin and not self.authorized():
+                return
+            query = parse_qs(urlsplit(self.path).query)
+            if path.endswith('player-candidates'):
+                self.send(200, store.player_candidates(query))
+            else:
+                self.send(200, store.player_catalog(query, admin))
+        elif re.fullmatch(r'/api/(?:admin/)?players/p[a-f0-9]{24}', path):
+            admin = path.startswith('/api/admin/')
+            if admin and not self.authorized():
+                return
+            player = store.player_detail(path.split('/')[-1], admin)
+            self.send(200 if player else 404, player or {'error': '选手不存在'})
         elif path == '/api/admin/session':
             if self.authorized():
                 self.send(200, {'ok': True})
         elif path == '/api/health':
-            self.send(200, {'ok': True, 'contests': len(store.stations()), 'time': time.time()})
+            self.send(200, {'ok': True, 'contests': len(store.stations()), 'time': time.time(),
+                            'upstream': store.fetcher.traffic_snapshot()})
+        elif path in ['/players', '/players/']:
+            self.send(200, (ROOT / 'players.html').read_bytes(), 'text/html; charset=utf-8')
         elif path == '/' or path == '/index.html':
             self.send(200, (ROOT / 'index.html').read_bytes(), 'text/html; charset=utf-8')
-        elif path in ['/static/app.js', '/static/preferences.js', '/static/style.css']:
+        elif path in ['/static/app.js', '/static/preferences.js', '/static/medal-predictions.js', '/static/style.css', '/static/players.js', '/static/players.css']:
             self.send(200, (ROOT / path.lstrip('/')).read_bytes(), 'application/javascript; charset=utf-8' if path.endswith('.js') else 'text/css; charset=utf-8')
         elif path in ['/legacy', '/legacy/']:
             self.send(200, (ROOT / 'legacy/index.html').read_bytes(), 'text/html; charset=utf-8')
@@ -1165,7 +1760,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         path = urlsplit(self.path).path
-        if not re.fullmatch(r'/api/admin/contests/[a-z0-9-]+(?:/import)?', path):
+        if path != '/api/admin/players' and not re.fullmatch(r'/api/admin/contests/[a-z0-9-]+(?:/import)?', path):
             self.send(404, {'error': 'Not found'})
             return
         if not self.authorized():
@@ -1182,15 +1777,19 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
                 raise ValueError('配置内容格式不正确')
-            if path.endswith('/import'):
+            if path == '/api/admin/players':
+                self.send(200, self.server.store.save_player(data))
+            elif path.endswith('/import'):
                 self.send(200, self.server.store.import_public(path.split('/')[-2], data))
             else:
                 self.send(200, self.server.store.update(path.split('/')[-1], data))
         except StopIteration:
             self.send(404, {'error': '赛站不存在'})
+        except Conflict as exc:
+            self.send(409, {'error': str(exc)})
         except (ValueError, KeyError, TypeError) as exc:
             self.send(400, {'error': str(exc)[:240]})
-        except OSError:
+        except (OSError, sqlite3.Error):
             LOG.exception('Config persistence failed')
             self.send(500, {'error': '配置写入失败，请检查服务器磁盘'})
 
@@ -1209,6 +1808,7 @@ def main():
     server.store, server.token = store, token
     threading.Thread(target=store.worker, daemon=True).start()
     threading.Thread(target=store.ratings.worker, args=(store.cf_handles, store.cf_contests), daemon=True).start()
+    threading.Thread(target=store.player_summary_worker, daemon=True).start()
     LOG.info('Listening on %s:%s; cache %s', *server.server_address, store.directory)
     server.serve_forever()
 
