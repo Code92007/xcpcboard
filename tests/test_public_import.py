@@ -2,6 +2,7 @@ import copy
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import server
 from public_import import match_teams, plan_import
@@ -12,6 +13,59 @@ def team(tid, name='队伍', org='甲校', members=None):
 
 
 class PublicImportTests(unittest.TestCase):
+    def test_vocational_schedule_only_imports_warmup_then_migrates_verified_accounts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = server.Store(directory)
+            station = store.station('vocational')
+            path = server.board_source(station['board_url'])[0]
+            warmup = server.board_source(station['warmup_board_url'])[0]
+            key, old_key = server.source_key(path), server.source_key(warmup)
+            title = '第十二届中国大学生程序设计竞赛（高职专场）'
+            formal = dict(contest=dict(title=title, start_time='2026-11-28 12:00:00',
+                                      end_time='2026-11-28 17:00:00', frozen_minute=60),
+                          team=[], problem=[], solution=[], ccpc_meta=dict(n_problems=12))
+            practice = copy.deepcopy(formal)
+            practice['contest'].update(title=title+'-热身赛', start_time='2026-11-28 09:30:00',
+                                       end_time='2026-11-28 11:00:00')
+            practice['team'] = [dict(team_id='A01', name='同队', school='甲校', tmember='甲, 乙，丙')]
+            with patch.object(store.fetcher, 'get', side_effect=[formal, practice]) as fetch:
+                store.refresh(station)
+            self.assertEqual(fetch.call_count, 2)
+            pending = store.board('vocational')
+            self.assertIsNone(pending['board'])
+            self.assertTrue(pending['health']['awaiting_publication'])
+            self.assertEqual(pending['station']['start_time'], server.epoch('2026-11-28T12:00:00+08:00'))
+            self.assertEqual(pending['station']['preference_preview']['teams'][0]['members'], ['甲','乙','丙'])
+            source_station = store.station('xian')
+            source_path = server.board_source(source_station['board_url'])[0]
+            source_raw = server.iccpc_raw(copy.deepcopy(practice), source_path)
+            source_raw['teams'][0]['team_id'] = 'old'
+            store.raw[server.source_key(source_path)] = source_raw
+            source = store.public_station(source_station)['source']
+            store.update('xian', dict(source=source, notes={'old':'群友备注'},
+                public_groups=[dict(id='friends', name='群友', teams=['old'])],
+                cf_bindings={'old':[dict(member='甲', handle='first'), dict(member='丙', handle='third')]}))
+            imported = store.import_public('vocational', dict(source=old_key,
+                sources=[dict(id='xian', source=source)], groups=['群友'], apply=True))
+            self.assertEqual(imported['station']['public_groups'][0]['teams'], ['A01'])
+            self.assertEqual(len(imported['station']['cf_bindings']['A01']), 2)
+            self.assertNotIn(key, store.station('vocational')['profiles'])
+            warmup_profile = copy.deepcopy(store.station('vocational')['profiles'][old_key])
+            restored = server.Store(directory)
+            self.assertIsNone(restored.board('vocational')['board'])
+            formal['team'] = [dict(team_id='#cpc1012_B02', name='同队', school='甲校', tmember='甲,乙,丁')]
+            with patch.object(restored.fetcher, 'get', return_value=formal):
+                restored.refresh(restored.station('vocational'))
+            public = restored.board('vocational')
+            self.assertEqual(public['board']['teams'][0]['members'], ['甲','乙','丁'])
+            self.assertFalse(public['health'].get('awaiting_publication', False))
+            self.assertEqual(public['station']['notes'], {'B02':'群友备注'})
+            self.assertEqual(public['station']['public_groups'][0]['teams'], ['B02'])
+            self.assertEqual(public['station']['cf_bindings'], {'B02':[dict(member='甲', handle='first')]})
+            self.assertEqual(public['station']['preference_sources'][0]['team_map'], {'A01':'B02'})
+            self.assertEqual(restored.station('vocational')['profiles'][old_key], warmup_profile)
+            self.assertEqual(server.Store(directory).station('vocational'), restored.station('vocational'))
+
     def test_pending_rosters_support_public_import_without_creating_formal_profiles(self):
         with tempfile.TemporaryDirectory() as directory:
             store = server.Store(directory)

@@ -33,7 +33,7 @@ class PreferenceTests(unittest.TestCase):
             station.pop('warmup_board_url')
             station.update(title='自定义厦门', board_url=server.XIAMEN_STATION['warmup_board_url'],
                            reveal=True, profiles={old_key:copy.deepcopy(profile)})
-            others = copy.deepcopy(store.config['contests'][:-1])
+            others = copy.deepcopy([s for s in store.config['contests'] if s['id'] != 'xiamen'])
             server.atomic_json(store.config_path, store.config)
             for raw in [old, new]:
                 server.atomic_json(Path(directory)/(server.source_key(raw['path'])+'.json.gz'), raw, True)
@@ -49,7 +49,7 @@ class PreferenceTests(unittest.TestCase):
             self.assertEqual(public['cf_bindings'], {'B02':[dict(member='甲', handle='first')]})
             self.assertEqual(public['preference_sources'][0]['team_map'], {'A01':'B02'})
             self.assertEqual(upgraded.station('xiamen')['profiles'][old_key], profile)
-            self.assertEqual(upgraded.config['contests'][:-1], others)
+            self.assertEqual([s for s in upgraded.config['contests'] if s['id'] != 'xiamen'], others)
             self.assertEqual(server.Store(directory).station('xiamen'), upgraded.station('xiamen'))
 
     def test_leshan_pending_then_formal_preserves_profiles_bindings_and_browser_mapping(self):

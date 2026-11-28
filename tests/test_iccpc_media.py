@@ -34,6 +34,15 @@ def board(data, sec=20000, **options):
 
 
 class IccpcTests(unittest.TestCase):
+    def test_member_delimiters_are_consistent_for_board_and_binding_verification(self):
+        for text in ['甲、乙、丙', '甲, 乙,丙', ' 甲，乙，丙， ']:
+            with self.subTest(text=text):
+                data = fixture(1)
+                data['team'][0]['tmember'] = text
+                raw = server.iccpc_raw(data, PATH)
+                self.assertEqual(server.raw_member_map(raw), {'0':['甲','乙','丙']})
+                self.assertEqual(board(data)['teams'][0]['members'], ['甲','乙','丙'])
+
     def test_unpublished_page_provides_schedule_then_poll_loads_real_board(self):
         uid = PATH.split(':')[1]
         data_url = 'https://rank.iccpc.cn/upload/outrank_attach/' + uid + '/rank.json'

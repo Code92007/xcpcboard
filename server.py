@@ -58,6 +58,10 @@ XIAMEN_STATION = dict(id='xiamen', title='CCPC 厦门',
                      board_url='https://rank.iccpc.cn/r/1989b4be-6119-4676-86bd-3fb465f558ca',
                      warmup_board_url='https://rank.iccpc.cn/r/ac42d11a-2067-4a9f-a3d1-d70b7d26c708',
                      room='', freeze_after=4, reveal=False, archive_mode='auto', profiles={})
+VOCATIONAL_STATION = dict(id='vocational', title='CCPC 高职赛',
+                         board_url='https://rank.iccpc.cn/r/f0b3bd23-0367-4b40-84dd-e0f493fb48f2',
+                         warmup_board_url='https://rank.iccpc.cn/r/c94c743d-c9bd-40c2-9eae-ddbbaa30cbe8',
+                         room='', freeze_after=4, reveal=False, archive_mode='auto', profiles={})
 AC = {'AC', 'OK', 'CORRECT', 'ACCEPTED'}
 PENDING = {'PD', 'PENDING', 'WAITING', 'COMPILING', 'JUDGING', 'FROZEN'}
 REJECTED = {'WA', 'WRONG_ANSWER', 'RJ', 'REJECTED', 'INCORRECT', 'NO', 'NO_OUTPUT',
@@ -148,6 +152,10 @@ def iccpc_team_id(value):
     return text.split('_', 1)[1] if text.startswith('#cpc') and '_' in text else text
 
 
+def iccpc_members(team):
+    return [name.strip() for name in re.split(r'[、,，]', str(team.get('tmember') or '')) if name.strip()]
+
+
 def same_iccpc_contest(old, new):
     """UUID boards need an explicit parent plus matching contest title and year."""
     if old.get('provider') != 'iccpc' or new.get('provider') != 'iccpc':
@@ -196,7 +204,7 @@ def raw_member_map(raw):
     result = {}
     for team in entries(raw['teams']):
         if raw.get('provider') == 'iccpc':
-            tid, members = iccpc_team_id(team['id']), str(team.get('tmember') or '').split('、')
+            tid, members = iccpc_team_id(team['id']), iccpc_members(team)
         else:
             tid, members = str(team['id']), team.get('members') or []
             if isinstance(members, str):
@@ -489,7 +497,7 @@ def build_iccpc(raw, station, now=None, *, full_events=False):
         groups = ['unofficial'] if kind == 2 else ['official']
         if kind == 1:
             groups.append('girl')
-        members = str(t.get('tmember') or '').split('、')
+        members = iccpc_members(t)
         location = str(t.get('room') or '')
         if re.fullmatch(r'[A-Za-z]+', location) and re.fullmatch(re.escape(location) + r'\d{1,4}', team_id):
             location = team_id
@@ -759,7 +767,7 @@ class Store:
             if any(s['id'] in ('xian', 'changchun', 'chengdu') for s in self.config['contests']):
                 changed = False
                 for default in [CHENGDU_STATION, WUHAN_STATION, GIRLS_STATION, NANJING_STATION, LESHAN_STATION,
-                                SHENYANG_STATION, JINGZHOU_STATION, XIAMEN_STATION]:
+                                SHENYANG_STATION, JINGZHOU_STATION, XIAMEN_STATION, VOCATIONAL_STATION]:
                     if not any(s['id'] == default['id'] for s in self.config['contests']):
                         self.config['contests'].append(copy.deepcopy(default))
                         changed = True
@@ -781,7 +789,8 @@ class Store:
                 dict(id='changchun', title='CCPC 长春', board_url='https://rank.iccpc.cn/r/8a3a28e3-f6b3-4a58-b4ac-fa8039fb2c72', room='', freeze_after=4, reveal=False, profiles={}),
                 copy.deepcopy(CHENGDU_STATION), copy.deepcopy(WUHAN_STATION), copy.deepcopy(GIRLS_STATION),
                 copy.deepcopy(NANJING_STATION), copy.deepcopy(LESHAN_STATION),
-                copy.deepcopy(SHENYANG_STATION), copy.deepcopy(JINGZHOU_STATION), copy.deepcopy(XIAMEN_STATION)]}
+                copy.deepcopy(SHENYANG_STATION), copy.deepcopy(JINGZHOU_STATION), copy.deepcopy(XIAMEN_STATION),
+                copy.deepcopy(VOCATIONAL_STATION)]}
             atomic_json(self.config_path, self.config)
         for station in self.config['contests']:
             path = board_source(station['board_url'])[0]
@@ -865,10 +874,13 @@ class Store:
     def preference_key(self, station):
         path = board_source(station['board_url'])[0]
         key = source_key(path)
-        if path.startswith('iccpc:') and key not in self.raw:
+        raw = self.raw.get(key)
+        if path.startswith('iccpc:') and (not raw or not raw.get('teams')):
             parent = board_source(station.get('warmup_board_url', ''))[0]
             old_key = source_key(parent)
-            if parent and parent != path and self.raw.get(old_key, {}).get('provider') == 'iccpc':
+            old = self.raw.get(old_key, {})
+            if (parent and parent != path and old.get('provider') == 'iccpc'
+                    and (not raw or same_iccpc_contest(old, raw))):
                 return old_key
         return key
 
@@ -1492,6 +1504,11 @@ class Store:
                                                 error='', last_attempt=time.time(), checking=False)
                     return
                 raw = iccpc_raw(payload, path)
+                # Some providers publish the schedule before the formal roster.
+                # Retain a verified warmup roster for follows and account editing.
+                previous_path = self.previous_path(path)
+                if not raw['teams'] and previous_path and source_key(previous_path) not in self.raw:
+                    self.refresh(dict(station, board_url=station['warmup_board_url'], reveal=False))
             else:
                 base = f'https://board.xcpcio.com/data/{path}/'
                 c = self.fetcher.get(base + 'config.json', ttl=60)
@@ -1547,7 +1564,10 @@ class Store:
         age = max(0, time.time() - health.get('last_success', 0)) if raw else None
         public = self.public_station(station)
         interval = self.sync_interval(public)
-        return dict(station=public, board=build_board(raw, station) if raw else None,
+        empty_roster = bool(raw and raw.get('provider') == 'iccpc' and not raw.get('teams'))
+        if empty_roster:
+            health.update(awaiting_publication=True, listing=dict(is_warmup='热身' in raw['config'].get('title', '')))
+        return dict(station=public, board=build_board(raw, station) if raw and not empty_roster else None,
                     health={**health, 'age': age, 'stale': bool(raw and (health.get('error') or age > interval * 3)),
                             'configured': bool(path), 'poll_seconds': interval}, server_time=time.time())
 

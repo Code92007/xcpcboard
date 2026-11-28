@@ -151,7 +151,7 @@ class PersistenceTests(unittest.TestCase):
         server.atomic_json(self.store.config_path, previous)
         upgraded = server.Store(self.temp.name)
         self.assertEqual([s['id'] for s in upgraded.config['contests']],
-                         ['xian', 'changchun', 'chengdu', 'wuhan', 'girls', 'nanjing', 'leshan', 'shenyang', 'jingzhou', 'xiamen'])
+                         ['xian', 'changchun', 'chengdu', 'wuhan', 'girls', 'nanjing', 'leshan', 'shenyang', 'jingzhou', 'xiamen', 'vocational'])
         self.assertEqual(upgraded.config['contests'][:2], previous['contests'])
         self.assertEqual(server.Store(self.temp.name).config, upgraded.config)
 
@@ -206,7 +206,7 @@ class PersistenceTests(unittest.TestCase):
         path = server.board_source(self.store.station('leshan')['board_url'])[0]
         self.store.raw[server.source_key(path)] = dict(provider='iccpc', config=dict(start_time='2026-11-07 15:00:00'),
                                                      time_context=dict(wall_clock_timezone='Asia/Shanghai'))
-        expected = ['nanjing', 'leshan', 'wuhan', 'girls', 'chengdu', 'changchun', 'xian', 'shenyang', 'jingzhou', 'xiamen']
+        expected = ['nanjing', 'leshan', 'wuhan', 'girls', 'chengdu', 'changchun', 'xian', 'shenyang', 'jingzhou', 'xiamen', 'vocational']
         self.assertEqual([s['id'] for s in self.store.stations()], expected)
         self.store.update('xian', dict(pinned=True))
         self.assertEqual([s['id'] for s in self.store.stations()], expected)
@@ -218,7 +218,7 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual(self.store.config, before)
 
     def test_unpublished_stations_keep_stable_order_after_restart(self):
-        expected = ['xian', 'changchun', 'chengdu', 'wuhan', 'girls', 'nanjing', 'leshan', 'shenyang', 'jingzhou', 'xiamen']
+        expected = ['xian', 'changchun', 'chengdu', 'wuhan', 'girls', 'nanjing', 'leshan', 'shenyang', 'jingzhou', 'xiamen', 'vocational']
         self.assertEqual([s['id'] for s in self.store.stations()], expected)
         self.assertIsNone(self.store.board('girls')['board'])
         self.assertEqual([s['id'] for s in server.Store(self.temp.name).stations()], expected)
