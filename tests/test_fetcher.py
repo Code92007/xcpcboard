@@ -19,6 +19,18 @@ def response(data, etag):
 
 
 class FetcherTests(unittest.TestCase):
+    def test_explicit_international_source_reads_and_caches_that_origin_directly(self):
+        fetcher = server.Fetcher()
+        replies = [response([], 'international-prestart'),
+                   HTTPError(INTERNATIONAL+'run.json', 304, 'Not Modified', {}, None)]
+        with patch.object(fetcher.opener, 'open', side_effect=replies) as request:
+            self.assertEqual(fetcher.get(INTERNATIONAL+'run.json'), [])
+            self.assertEqual(fetcher.get(INTERNATIONAL+'run.json'), [])
+        self.assertEqual([call.args[0].full_url for call in request.call_args_list],
+                         [INTERNATIONAL+'run.json'] * 2)
+        self.assertEqual(request.call_args_list[1].args[0].get_header('If-none-match'), 'international-prestart')
+        self.assertNotIn(PRIMARY+'run.json', fetcher.cache)
+
     def test_gzip_and_304_reuse_transfer_only_compressed_bytes(self):
         fetcher = server.Fetcher()
         body = json.dumps([{'id':str(i), 'status':'ACCEPTED'} for i in range(100)]).encode()

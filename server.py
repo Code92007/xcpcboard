@@ -62,6 +62,9 @@ VOCATIONAL_STATION = dict(id='vocational', title='CCPC 高职赛',
                          board_url='https://rank.iccpc.cn/r/f0b3bd23-0367-4b40-84dd-e0f493fb48f2',
                          warmup_board_url='https://rank.iccpc.cn/r/c94c743d-c9bd-40c2-9eae-ddbbaa30cbe8',
                          room='', freeze_after=4, reveal=False, archive_mode='auto', profiles={})
+SHANGHAI_STATION = dict(id='shanghai', title='ICPC 上海',
+                      board_url='https://xcpcio.com/board/icpc/51st/shanghai?group=official',
+                      room='', freeze_after=4, reveal=False, archive_mode='auto', profiles={})
 AC = {'AC', 'OK', 'CORRECT', 'ACCEPTED'}
 PENDING = {'PD', 'PENDING', 'WAITING', 'COMPILING', 'JUDGING', 'FROZEN'}
 REJECTED = {'WA', 'WRONG_ANSWER', 'RJ', 'REJECTED', 'INCORRECT', 'NO', 'NO_OUTPUT',
@@ -670,7 +673,7 @@ class Fetcher:
         return data
 
     def get(self, url, ttl=0):
-        if not url.startswith('https://board.xcpcio.com/data/') and not re.fullmatch(r'https://rank\.iccpc\.cn/upload/outrank_attach/[0-9a-f-]{36}/rank\.json', url) and url != 'https://cpc.csgrandeur.cn/upload/outrank_attach/88998553-ce66-46ec-a062-1beb357d774c/rank.json':
+        if not url.startswith(('https://board.xcpcio.com/data/', 'https://xcpcio.com/board/data/')) and not re.fullmatch(r'https://rank\.iccpc\.cn/upload/outrank_attach/[0-9a-f-]{36}/rank\.json', url) and url != 'https://cpc.csgrandeur.cn/upload/outrank_attach/88998553-ce66-46ec-a062-1beb357d774c/rank.json':
             raise ValueError('不支持的数据源')
         primary = 'https://board.xcpcio.com/data/'
         international = 'https://xcpcio.com/board/data/'
@@ -767,7 +770,8 @@ class Store:
             if any(s['id'] in ('xian', 'changchun', 'chengdu') for s in self.config['contests']):
                 changed = False
                 for default in [CHENGDU_STATION, WUHAN_STATION, GIRLS_STATION, NANJING_STATION, LESHAN_STATION,
-                                SHENYANG_STATION, JINGZHOU_STATION, XIAMEN_STATION, VOCATIONAL_STATION]:
+                                SHENYANG_STATION, JINGZHOU_STATION, XIAMEN_STATION, VOCATIONAL_STATION,
+                                SHANGHAI_STATION]:
                     if not any(s['id'] == default['id'] for s in self.config['contests']):
                         self.config['contests'].append(copy.deepcopy(default))
                         changed = True
@@ -790,7 +794,7 @@ class Store:
                 copy.deepcopy(CHENGDU_STATION), copy.deepcopy(WUHAN_STATION), copy.deepcopy(GIRLS_STATION),
                 copy.deepcopy(NANJING_STATION), copy.deepcopy(LESHAN_STATION),
                 copy.deepcopy(SHENYANG_STATION), copy.deepcopy(JINGZHOU_STATION), copy.deepcopy(XIAMEN_STATION),
-                copy.deepcopy(VOCATIONAL_STATION)]}
+                copy.deepcopy(VOCATIONAL_STATION), copy.deepcopy(SHANGHAI_STATION)]}
             atomic_json(self.config_path, self.config)
         for station in self.config['contests']:
             path = board_source(station['board_url'])[0]
@@ -1471,7 +1475,7 @@ class Store:
             return not last or now - last >= self.sync_interval(station, now)
 
     def refresh(self, station):
-        path = board_source(station['board_url'])[0]
+        path, board_url, _ = board_source(station['board_url'])
         if not path:
             return
         key = source_key(path)
@@ -1510,7 +1514,8 @@ class Store:
                 if not raw['teams'] and previous_path and source_key(previous_path) not in self.raw:
                     self.refresh(dict(station, board_url=station['warmup_board_url'], reveal=False))
             else:
-                base = f'https://board.xcpcio.com/data/{path}/'
+                origin = 'https://xcpcio.com/board/data/' if board_url.startswith('https://xcpcio.com/board/') else 'https://board.xcpcio.com/data/'
+                base = f'{origin}{path}/'
                 c = self.fetcher.get(base + 'config.json', ttl=60)
                 with ThreadPoolExecutor(max_workers=3) as pool:
                     ft = pool.submit(self.fetcher.get, base + 'team.json', 300)

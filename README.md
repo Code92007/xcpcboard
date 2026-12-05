@@ -4,6 +4,8 @@
 
 线上看板：<https://xcpcboard.wannafly.cn/>，HTTP 入口会自动跳转到 HTTPS。
 
+上海站已接入 [2026 年 12 月 6 日 09:00–14:00（北京时间）的正式赛榜单](https://xcpcio.com/board/icpc/51st/shanghai)，可通过 `#shanghai` 直达，归入区域赛，默认启用封榜保护并在结束后自动归档。开赛前可查看已公布的名单并添加关注、分组、备注和 CF 绑定。升级自动补充缺失的上海赛站，保留已有赛站设置。
+
 ## 使用
 
 ```sh
@@ -66,7 +68,7 @@ CCPC 高职赛已接入 [2026 年 11 月 28 日 12:00–17:00 的正式赛榜单
 
 ## 数据与缓存
 
-研究依据为 [XCPCIO 公开数据](https://board.xcpcio.com/icpc/51st/xian-warmup?group=official) 和 [上游 core 实现](https://github.com/xcpcio/xcpcio/tree/main/packages/libs/core/src)。服务端直接读取 `config.json`、`team.json`、`run.json` 和配置引用的学校数据；官方国内入口返回 403 时，自动切换至官方国际站 `https://xcpcio.com/board/data/`，后续轮询复用可用入口，两端缓存和条件请求分别管理，赛站链接及关注、分组、备注和 CF 绑定不变。兼容旧 `problem_id` 和新版 `problems`、多语言队名、秒/毫秒时间戳。罚时忽略 CE/PE 等上游不计罚时结果，支持按秒、按题取整到分钟或汇总后取整，按解题数、罚时、最后解题分钟排序，平分共享名次。
+研究依据为 [XCPCIO 公开数据](https://board.xcpcio.com/icpc/51st/xian-warmup?group=official) 和 [上游 core 实现](https://github.com/xcpcio/xcpcio/tree/main/packages/libs/core/src)。服务端直接读取 `config.json`、`team.json`、`run.json` 和配置引用的学校数据；配置国际站链接时直接读取国际站数据，避免国内站尚未同步新赛事时返回 404。官方国内入口返回 403 时，自动切换至官方国际站 `https://xcpcio.com/board/data/`，后续轮询复用可用入口，两端缓存和条件请求分别管理，赛站链接及关注、分组、备注和 CF 绑定不变。兼容旧 `problem_id` 和新版 `problems`、多语言队名、秒/毫秒时间戳。罚时忽略 CE/PE 等上游不计罚时结果，支持按秒、按题取整到分钟或汇总后取整，按解题数、罚时、最后解题分钟排序，平分共享名次。
 
 CCPC 数据源读取 `https://rank.iccpc.cn/upload/outrank_attach/<榜单ID>/rank.json`，北京时间解析 `time_context`。实现对照 [CCPC 页面源码](https://rank.iccpc.cn/static/ojweb/csgoj/contest/rank_ccpc.js) 和 [计分核心](https://rank.iccpc.cn/static/ojweb/csgoj/contest/rank_core.js)：CE 不罚时、PE 罚时，累计秒数后统一向下取整到分钟，排名不使用 XCPCIO 的最后解题时间规则。没有提交的注册队伍也可提前关注。
 
